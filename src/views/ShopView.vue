@@ -1,14 +1,21 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { apiRequest } from '../lib/api'
 import { useCartStore } from '../store/cart'
 import { isShowcaseMode, showcaseProducts } from '../lib/showcase'
 
 const cart = useCartStore()
 const products = ref([])
+const categories = ref([])
+const selectedCategory = ref('')
 const loading = ref(true)
 const errorMessage = ref('')
 const notice = ref('')
+const filteredProducts = computed(() =>
+  selectedCategory.value
+    ? products.value.filter((product) => product.categorySlug === selectedCategory.value)
+    : products.value,
+)
 const money = (cents) =>
   new Intl.NumberFormat('zh-TW', {
     style: 'currency',
@@ -23,7 +30,13 @@ onMounted(async () => {
       await cart.load()
       return
     }
-    ;[products.value] = await Promise.all([apiRequest('/api/products'), cart.load()])
+    ;[products.value, categories.value] = await Promise.all([
+      apiRequest('/api/products'),
+      apiRequest('/api/categories'),
+    ]).then(async (result) => {
+      await cart.load()
+      return result
+    })
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '目前無法載入商品。'
   } finally {
@@ -69,14 +82,24 @@ const addToCart = async (product) => {
     <section class="shop-catalog" aria-label="商品列表">
       <div class="shop-section-heading">
         <div><span class="section-kicker">CURATED FOR YOUR DAYS</span><h2>日常選物</h2></div>
-        <span>{{ products.length }} 件好物</span>
+        <span>{{ filteredProducts.length }} 件好物</span>
+      </div>
+      <div v-if="categories.length" class="shop-category-tabs" aria-label="商品分類">
+        <button :class="{ active: !selectedCategory }" type="button" @click="selectedCategory = ''">全部商品</button>
+        <button
+          v-for="category in categories"
+          :key="category.id"
+          :class="{ active: selectedCategory === category.slug }"
+          type="button"
+          @click="selectedCategory = category.slug"
+        >{{ category.name }}</button>
       </div>
       <div v-if="notice" class="notice-banner" role="status">{{ notice }}</div>
       <div v-if="errorMessage" class="error-banner" role="alert">{{ errorMessage }}</div>
       <p v-if="loading" class="shop-empty-state">正在載入商品…</p>
-      <p v-else-if="!products.length" class="shop-empty-state">目前沒有上架商品，敬請期待。</p>
+      <p v-else-if="!filteredProducts.length" class="shop-empty-state">目前沒有上架商品，敬請期待。</p>
       <div v-else class="product-grid">
-        <article v-for="product in products" :key="product.id" class="product-card">
+        <article v-for="product in filteredProducts" :key="product.id" class="product-card">
           <router-link :to="`/shop#${product.id}`" class="product-image-link" :aria-label="product.name">
             <img :src="product.image" :alt="product.name" loading="lazy" />
             <span v-if="product.stock <= 3" class="product-stock-tag">

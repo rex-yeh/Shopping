@@ -1,5 +1,5 @@
 import bcrypt from 'bcryptjs'
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -102,6 +102,7 @@ app.use(
         styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
         scriptSrc: ["'self'"],
         connectSrc: ["'self'"],
+        frameSrc: ["'self'", 'https://www.openstreetmap.org'],
       },
     },
   }),
@@ -388,12 +389,14 @@ const expirePendingOrders = db.transaction(() => {
   for (const order of expiredOrders) {
     for (const item of items.all(order.id)) restoreStock.run(item.quantity, item.productId)
     cancelOrder.run(order.id)
+    db.prepare("UPDATE orders SET fulfillment_status = 'cancelled' WHERE id = ?").run(order.id)
   }
 })
 
 const productFields = `
   id, name, description, price_cents AS priceCents, image,
-  stock, is_active AS isActive, created_at AS createdAt, updated_at AS updatedAt
+  stock, is_active AS isActive, category_id AS categoryId,
+  created_at AS createdAt, updated_at AS updatedAt
 `
 
 app.get('/api/health', (_request, response) => response.json({ status: 'ok' }))
@@ -425,12 +428,68 @@ app.post('/api/auth/login', authRateLimit, (request, response, next) => {
   startUserSession(request, account, response, next)
 })
 
-app.post('/api/member/register', signupRateLimit, (request, response, next) => {
-  const { username, name, password } = request.body || {}
-  const cleanUsername = typeof username === 'string' ? username.trim().toLowerCase() : ''
+const verificationCodeHash = (code) =>
+  createHash('sha256').update(String(code)).digest('hex')
+
+const randomIntForVerification = () =>
+  100000 + (randomBytes(4).readUInt32BE(0) % 900000)
+
+const sendVerificationEmail = async ({ email, name, code, verificationToken }) => {
+  const publicAppUrl = (process.env.PUBLIC_APP_URL || 'http://127.0.0.1:5173').replace(/\/$/, '')
+  const verificationUrl = `${publicAppUrl}/account?verify=${encodeURIComponent(verificationToken)}`
+  const html = `
+    <div style="font-family:sans-serif;color:#30362f">
+      <h2>好日生活會員驗證</h2>
+      <p>${name}，您好：</p>
+      <p>請使用以下驗證碼：<strong style="font-size:24px;letter-spacing:.12em">${code}</strong></p>
+      <p>或點擊以下連結完成驗證：</p>
+      <p><a href="${verificationUrl}">${verificationUrl}</a></p>
+      <p>驗證碼與連結均於 30 分鐘後失效。</p>
+    </div>
+  `
+  if (!process.env.RESEND_API_KEY) {
+    if (process.env.NODE_ENV !== 'production') {
+      console.log(`[開發驗證郵件] ${email} 驗證碼：${code}`)
+      console.log(`[開發驗證連結] ${verificationUrl}`)
+    }
+    return
+  }
+  const upstream = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      from: process.env.EMAIL_FROM || 'Goodday Studio <onboarding@resend.dev>',
+      to: [email],
+      subject: '好日生活會員驗證碼',
+      html,
+    }),
+  })
+  if (!upstream.ok) {
+    const detail = await upstream.text()
+    throw appError(502, `驗證郵件寄送失敗：${detail.slice(0, 200)}`)
+  }
+}
+
+const createVerifiedMember = (pending) => {
+  const id = `member-${randomUUID()}`
+  db.prepare(`
+    INSERT INTO users (id, username, name, password_hash, role_id, email, phone, address)
+    VALUES (?, ?, ?, ?, 'guest', ?, ?, NULL)
+  `).run(id, pending.email, pending.name, pending.password_hash, pending.email, pending.phone)
+  db.prepare('DELETE FROM pending_members WHERE id = ?').run(pending.id)
+  return userById.get(id)
+}
+
+app.post('/api/member/register', signupRateLimit, async (request, response, next) => {
+  const { username, name, password, phone = '' } = request.body || {}
+  const email = typeof username === 'string' ? username.trim().toLowerCase() : ''
   const cleanName = typeof name === 'string' ? name.trim() : ''
-  if (!/^[a-z0-9._-]{3,30}$/.test(cleanUsername)) {
-    sendError(response, 400, '帳號需為 3–30 個小寫英數字、點、底線或連字號。')
+  const cleanPhone = typeof phone === 'string' ? phone.trim() : ''
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 120) {
+    sendError(response, 400, '帳號請使用有效的電子郵件地址。')
     return
   }
   if (!cleanName || cleanName.length > 60) {
@@ -441,25 +500,152 @@ app.post('/api/member/register', signupRateLimit, (request, response, next) => {
     sendError(response, 400, '密碼至少 10 個字元。')
     return
   }
+  if (cleanPhone && !/^[-0-9+()#* ]{8,24}$/.test(cleanPhone)) {
+    sendError(response, 400, '請輸入有效的聯絡電話。')
+    return
+  }
+  if (db.prepare('SELECT id FROM users WHERE username = ?').get(email)) {
+    sendError(response, 409, '此帳號已被使用。')
+    return
+  }
   const guestRole = db.prepare('SELECT id FROM roles WHERE id = ?').get('guest')
   if (!guestRole) {
     sendError(response, 503, '會員角色尚未設定，請聯絡管理員。')
     return
   }
-  const id = `member-${randomUUID()}`
-  try {
-    db.prepare(`
-      INSERT INTO users (id, username, name, password_hash, role_id)
-      VALUES (?, ?, ?, ?, 'guest')
-    `).run(id, cleanUsername, cleanName, bcrypt.hashSync(password, 12))
-  } catch (error) {
-    if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
-      sendError(response, 409, '此帳號已被使用。')
-      return
-    }
-    throw error
+  const code = String(randomIntForVerification()).padStart(6, '0')
+  const verificationToken = randomBytes(32).toString('hex')
+  const pending = {
+    id: `pending-${randomUUID()}`,
+    email,
+    name: cleanName,
+    password_hash: bcrypt.hashSync(password, 12),
+    phone: cleanPhone || null,
+    code_hash: verificationCodeHash(code),
+    verification_token: verificationToken,
+    expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
   }
-  startUserSession(request, userById.get(id), response, next)
+  db.prepare(`
+    INSERT INTO pending_members (
+      id, email, name, password_hash, phone, code_hash, verification_token, expires_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(email) DO UPDATE SET
+      name = excluded.name,
+      password_hash = excluded.password_hash,
+      phone = excluded.phone,
+      code_hash = excluded.code_hash,
+      verification_token = excluded.verification_token,
+      expires_at = excluded.expires_at,
+      attempts = 0,
+      created_at = CURRENT_TIMESTAMP
+  `).run(
+    pending.id,
+    pending.email,
+    pending.name,
+    pending.password_hash,
+    pending.phone,
+    pending.code_hash,
+    pending.verification_token,
+    pending.expires_at,
+  )
+  try {
+    await sendVerificationEmail({ email, name: cleanName, code, verificationToken })
+  } catch (error) {
+    db.prepare('DELETE FROM pending_members WHERE email = ?').run(email)
+    next(error)
+    return
+  }
+  response.status(202).json({
+    pending: true,
+    email,
+    expiresInMinutes: 30,
+  })
+})
+
+const verifyPendingMember = (pending, submittedCode) => {
+  if (!pending) return { error: '驗證資料不存在或已過期。', status: 404 }
+  if (new Date(pending.expiresAt).getTime() <= Date.now()) {
+    db.prepare('DELETE FROM pending_members WHERE id = ?').run(pending.id)
+    return { error: '驗證碼已過期，請重新註冊。', status: 410 }
+  }
+  if (pending.attempts >= 5) {
+    return { error: '驗證嘗試次數過多，請重新註冊。', status: 429 }
+  }
+  const submittedHash = verificationCodeHash(submittedCode)
+  let matches = submittedHash.length === pending.codeHash.length
+  for (let index = 0; index < submittedHash.length; index += 1) {
+    if (submittedHash.charCodeAt(index) !== pending.codeHash.charCodeAt(index)) matches = false
+  }
+  if (!matches) {
+    db.prepare('UPDATE pending_members SET attempts = attempts + 1 WHERE id = ?').run(pending.id)
+    return { error: '驗證碼不正確。', status: 400 }
+  }
+  return { pending }
+}
+
+app.post('/api/member/verify-code', async (request, response, next) => {
+  const email = typeof request.body?.email === 'string' ? request.body.email.trim().toLowerCase() : ''
+  const code = typeof request.body?.code === 'string' ? request.body.code.trim() : ''
+  if (!/^\d{6}$/.test(code)) {
+    sendError(response, 400, '請輸入 6 位數驗證碼。')
+    return
+  }
+  const pending = db.prepare(`
+    SELECT id, email, name, password_hash AS passwordHash, phone,
+           code_hash AS codeHash, expires_at AS expiresAt, attempts
+    FROM pending_members WHERE email = ?
+  `).get(email)
+  const result = verifyPendingMember(pending, code)
+  if (result.error) {
+    sendError(response, result.status, result.error)
+    return
+  }
+  const member = db.transaction(() => createVerifiedMember({
+    id: pending.id,
+    email: pending.email,
+    name: pending.name,
+    password_hash: pending.passwordHash,
+    phone: pending.phone,
+  }))()
+  if (!member) {
+    sendError(response, 409, '此帳號已被使用或註冊資料衰老。')
+    return
+  }
+  startUserSession(request, member, response, next)
+})
+
+app.post('/api/member/verify-link', async (request, response, next) => {
+  const token = typeof request.body?.token === 'string' ? request.body.token.trim() : ''
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    sendError(response, 400, '驗證連結格式不正確。')
+    return
+  }
+  const pending = db.prepare(`
+    SELECT id, email, name, password_hash AS passwordHash, phone,
+           expires_at AS expiresAt
+    FROM pending_members WHERE verification_token = ?
+  `).get(token)
+  if (!pending) {
+    sendError(response, 404, '驗證連結不存在或已失效。')
+    return
+  }
+  if (new Date(pending.expiresAt).getTime() <= Date.now()) {
+    db.prepare('DELETE FROM pending_members WHERE id = ?').run(pending.id)
+    sendError(response, 410, '驗證連結已過期，請重新註冊。')
+    return
+  }
+  const member = db.transaction(() => createVerifiedMember({
+    id: pending.id,
+    email: pending.email,
+    name: pending.name,
+    password_hash: pending.passwordHash,
+    phone: pending.phone,
+  }))()
+  if (!member) {
+    sendError(response, 409, '此帳號已被使用或註冊資料衰老。')
+    return
+  }
+  startUserSession(request, member, response, next)
 })
 
 app.get('/api/auth/me', (request, response) => {
@@ -468,6 +654,30 @@ app.get('/api/auth/me', (request, response) => {
     actorUser: request.actorUser,
     viewingAs: request.isPreviewing,
   })
+})
+
+app.patch('/api/member/profile', requireAuthentication, (request, response) => {
+  const name = typeof request.body?.name === 'string' ? request.body.name.trim() : ''
+  const email = typeof request.body?.email === 'string' ? request.body.email.trim().toLowerCase() : ''
+  const phone = typeof request.body?.phone === 'string' ? request.body.phone.trim() : ''
+  const address = typeof request.body?.address === 'string' ? request.body.address.trim() : ''
+  if (!name || name.length > 60) {
+    sendError(response, 400, '姓名格式不正確。')
+    return
+  }
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    sendError(response, 400, '請輸入有效的電子郵件。')
+    return
+  }
+  if (phone && !/^[-0-9+()#* ]{8,24}$/.test(phone)) {
+    sendError(response, 400, '請輸入有效的聯絡電話。')
+    return
+  }
+  db.prepare(`
+    UPDATE users SET name = ?, email = ?, phone = ?, address = ? WHERE id = ? AND role_id = 'guest'
+  `).run(name, email || null, phone || null, address || null, request.actorUser.id)
+  const refreshed = getPublicUser(userById.get(request.actorUser.id))
+  response.json({ user: refreshed })
 })
 
 app.post('/api/auth/logout', requireAuthentication, (request, response, next) => {
@@ -490,17 +700,183 @@ app.get('/api/slides', (_request, response) => {
   )
 })
 
-app.get('/api/products', (_request, response) => {
+app.get('/api/products', (request, response) => {
+  const category = typeof request.query.category === 'string' ? request.query.category.trim() : ''
+  const categoryFilter = category
+    ? `AND (product_categories.slug = ? OR product_categories.id = ?)`
+    : ''
+  const params = category ? [category, category] : []
   response.json(
     db.prepare(`
-      SELECT id, name, description, price_cents AS priceCents, image, stock
-      FROM products WHERE is_active = 1 ORDER BY created_at, name
-    `).all(),
+      SELECT products.id, products.name, products.description,
+             products.price_cents AS priceCents, products.image, products.stock,
+             product_categories.id AS categoryId,
+             product_categories.name AS categoryName,
+             product_categories.slug AS categorySlug
+      FROM products
+      LEFT JOIN product_categories ON product_categories.id = products.category_id
+      WHERE products.is_active = 1
+        AND (product_categories.is_active = 1 OR product_categories.id IS NULL)
+        ${categoryFilter}
+      ORDER BY products.created_at, products.name
+    `).all(...params),
   )
+})
+
+app.get('/api/maps/geocode', async (request, response) => {
+  const address = typeof request.query.address === 'string' ? request.query.address.trim() : ''
+  if (!address) {
+    sendError(response, 400, '請提供地址。')
+    return
+  }
+  const url = new URL('https://nominatim.openstreetmap.org/search')
+  url.searchParams.set('format', 'jsonv2')
+  url.searchParams.set('limit', '1')
+  url.searchParams.set('countrycodes', 'tw')
+  url.searchParams.set('q', address)
+  try {
+    const upstream = await fetch(url, {
+      headers: { 'User-Agent': 'Goodday-Studio-Shopping/1.0' },
+    })
+    const data = await upstream.json()
+    if (!upstream.ok) throw appError(upstream.status, '地址地圖查詢失敗。')
+    const location = Array.isArray(data) && data[0]
+      ? { lat: Number(data[0].lat), lng: Number(data[0].lon), displayName: data[0].display_name }
+      : null
+    response.json({ location })
+  } catch (error) {
+    sendError(response, error.status || 502, error.message || '地址地圖查詢失敗。')
+  }
+})
+
+app.get('/api/convenience/providers', (_request, response) => {
+  const providers = db.prepare(`
+    SELECT id, name, code
+    FROM convenience_providers
+    WHERE is_active = 1
+    ORDER BY sort_order, name
+  `).all()
+  response.json({ providers })
+})
+
+app.get('/api/convenience/stores', (request, response) => {
+  const providerCode = typeof request.query.provider === 'string'
+    ? request.query.provider.trim().toLowerCase()
+    : ''
+  const search = typeof request.query.search === 'string'
+    ? request.query.search.trim()
+    : ''
+  const provider = db.prepare(`
+    SELECT id, name, code, store_api_base AS storeApiBase, store_api_key AS storeApiKey
+    FROM convenience_providers
+    WHERE code = ? AND is_active = 1
+  `).get(providerCode)
+  if (!provider) {
+    sendError(response, 404, '找不到此合作超商。')
+    return
+  }
+
+  const apiBase = provider.storeApiBase || process.env.CONVENIENCE_API_BASE
+  if (apiBase) {
+    const upstreamUrl = new URL('/stores', apiBase)
+    upstreamUrl.searchParams.set('provider', provider.code)
+    if (search) upstreamUrl.searchParams.set('search', search)
+    const address = typeof request.query.address === 'string' ? request.query.address.trim() : ''
+    if (address) upstreamUrl.searchParams.set('address', address)
+    const latitude = typeof request.query.lat === 'string' ? request.query.lat.trim() : ''
+    const longitude = typeof request.query.lng === 'string' ? request.query.lng.trim() : ''
+    if (latitude) upstreamUrl.searchParams.set('lat', latitude)
+    if (longitude) upstreamUrl.searchParams.set('lng', longitude)
+    void fetch(upstreamUrl, {
+      headers: (provider.storeApiKey || process.env.CONVENIENCE_API_KEY)
+        ? { Authorization: `Bearer ${provider.storeApiKey || process.env.CONVENIENCE_API_KEY}` }
+        : {},
+    })
+      .then(async (upstream) => {
+        const data = await upstream.json()
+        if (!upstream.ok) throw appError(upstream.status, data.error || '超商門市 API 查詢失敗。')
+        response.json({ provider, stores: Array.from(data.stores || []) })
+      })
+      .catch((error) => {
+        sendError(response, error.status || 502, error.message || '超商門市 API 查詢失敗。')
+      })
+    return
+  }
+
+  const term = search ? `%${search}%` : ''
+  const address = typeof request.query.address === 'string' ? request.query.address.trim() : ''
+  const districtTerms = address
+    ? address.match(/(台北市|新北市|桃園市|台中市|台南市|高雄市|[^\s]{2,3區])/g) || []
+    : []
+  const districtTerm = districtTerms[districtTerms.length - 1]
+  const filterTerm = search || districtTerm
+  const stores = filterTerm
+    ? db.prepare(`
+        SELECT id, name, address, external_id AS externalId
+        FROM convenience_stores
+        WHERE provider_id = ? AND is_active = 1
+          AND (name LIKE ? OR address LIKE ? OR COALESCE(external_id, '') LIKE ?)
+        ORDER BY sort_order, name
+      `).all(provider.id, `%${filterTerm}%`, `%${filterTerm}%`, `%${filterTerm}%`)
+    : db.prepare(`
+        SELECT id, name, address, external_id AS externalId
+        FROM convenience_stores
+        WHERE provider_id = ? AND is_active = 1
+        ORDER BY sort_order, name
+      `).all(provider.id)
+  response.json({ provider, stores })
 })
 
 app.get('/api/cart', (request, response) => {
   response.json({ items: getCartItems(cartOwnerKey(request)) })
+})
+
+const normalizeCouponCode = (value) =>
+  typeof value === 'string' ? value.trim().toUpperCase().slice(0, 40) : ''
+
+const calculateCouponDiscount = (coupon, subtotalCents) => {
+  if (!coupon) return 0
+  if (coupon.type === 'percent') {
+    return Math.min(subtotalCents, Math.round(subtotalCents * coupon.value / 100))
+  }
+  return Math.min(subtotalCents, coupon.value)
+}
+
+const findUsableCoupon = (code) => {
+  if (!code) return null
+  const coupon = db.prepare(`
+    SELECT code, type, value, expires_at AS expiresAt, usage_limit AS usageLimit,
+           used_count AS usedCount, is_active AS isActive
+    FROM coupons WHERE code = ? COLLATE NOCASE
+  `).get(code)
+  if (!coupon || !coupon.isActive) return null
+  if (coupon.expiresAt && new Date(coupon.expiresAt).getTime() <= Date.now()) return null
+  if (coupon.usageLimit > 0 && coupon.usedCount >= coupon.usageLimit) return null
+  return coupon
+}
+
+app.post('/api/coupons/validate', (request, response) => {
+  const code = normalizeCouponCode(request.body?.code)
+  if (!code) {
+    sendError(response, 400, '請輸入優惠序號。')
+    return
+  }
+  const coupon = findUsableCoupon(code)
+  if (!coupon) {
+    sendError(response, 404, '優惠序號無效、已停用或已失效。')
+    return
+  }
+  const subtotalCents = db.prepare(`
+    SELECT COALESCE(SUM(products.price_cents * cart_items.quantity), 0) AS subtotal
+    FROM cart_items JOIN products ON products.id = cart_items.product_id
+    WHERE cart_items.owner_key = ? AND products.is_active = 1
+  `).get(cartOwnerKey(request)).subtotal
+  response.json({
+    code: coupon.code,
+    type: coupon.type,
+    value: coupon.value,
+    discountCents: calculateCouponDiscount(coupon, subtotalCents),
+  })
 })
 
 app.post('/api/cart/items', requireNotPreviewing, (request, response) => {
@@ -585,12 +961,36 @@ app.post('/api/checkout', ...requireMemberMutation, (request, response) => {
   const shippingAddress = typeof request.body?.shippingAddress === 'string'
     ? request.body.shippingAddress.trim()
     : ''
+  const deliveryMethod = request.body?.deliveryMethod
+  const paymentMethod = request.body?.paymentMethod
+  const convenienceStore = typeof request.body?.convenienceStore === 'string'
+    ? request.body.convenienceStore.trim()
+    : ''
+  if (!['home', 'convenience'].includes(deliveryMethod)) {
+    sendError(response, 400, '請選擇配送方式。')
+    return
+  }
+  if (!['credit_card', 'home_cod', 'convenience_cod'].includes(paymentMethod)) {
+    sendError(response, 400, '請選擇付款方式。')
+    return
+  }
+  if (deliveryMethod === 'convenience' && !convenienceStore) {
+    sendError(response, 400, '請選擇超商取貨門市。')
+    return
+  }
+  if (deliveryMethod === 'convenience' && paymentMethod !== 'convenience_cod') {
+    sendError(response, 400, '超商取貨僅支援超商貨到付款。')
+    return
+  }
+  if (deliveryMethod === 'home' && !['credit_card', 'home_cod'].includes(paymentMethod)) {
+    sendError(response, 400, '宅配僅支援信用卡或宅配貨到付款。')
+    return
+  }
   if (
     !recipientName ||
     recipientName.length > 60 ||
     !/^[0-9+()#* -]{8,24}$/.test(recipientPhone) ||
-    shippingAddress.length < 5 ||
-    shippingAddress.length > 300
+    (deliveryMethod === 'home' && (shippingAddress.length < 5 || shippingAddress.length > 300))
   ) {
     sendError(response, 400, '請填寫有效的收件人、聯絡電話與配送地址。')
     return
@@ -610,8 +1010,19 @@ app.post('/api/checkout', ...requireMemberMutation, (request, response) => {
   }
 
   const orderId = `order-${randomUUID()}`
-  const totalCents = items.reduce((total, item) => total + item.priceCents * item.quantity, 0)
+  const subtotalCents = items.reduce((total, item) => total + item.priceCents * item.quantity, 0)
+  const couponCode = normalizeCouponCode(request.body?.couponCode)
+  const coupon = couponCode ? findUsableCoupon(couponCode) : null
+  if (couponCode && !coupon) {
+    sendError(response, 400, '優惠序號無效、已停用或已失效。')
+    return
+  }
+  const discountCents = coupon ? calculateCouponDiscount(coupon, subtotalCents) : 0
+  const totalCents = subtotalCents - discountCents
   const expiresAt = new Date(Date.now() + 20 * 60 * 1000).toISOString()
+  const orderShippingAddress = deliveryMethod === 'convenience'
+    ? convenienceStore
+    : shippingAddress
   try {
     const createOrder = db.transaction(() => {
       const reserveStock = db.prepare(`
@@ -625,16 +1036,24 @@ app.post('/api/checkout', ...requireMemberMutation, (request, response) => {
       db.prepare(`
         INSERT INTO orders (
           id, user_id, status, payment_provider, total_cents,
-          recipient_name, recipient_phone, shipping_address, expires_at
-        ) VALUES (?, ?, 'pending', 'mock', ?, ?, ?, ?, ?)
+          recipient_name, recipient_phone, shipping_address, expires_at,
+          coupon_code, discount_cents, delivery_method, payment_method,
+          convenience_store
+        ) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         orderId,
         request.currentUser.id,
+        paymentMethod,
         totalCents,
         recipientName,
         recipientPhone,
-        shippingAddress,
+        orderShippingAddress,
         expiresAt,
+        coupon?.code || null,
+        discountCents,
+        deliveryMethod,
+        paymentMethod,
+        deliveryMethod === 'convenience' ? convenienceStore : null,
       )
       const insertItem = db.prepare(`
         INSERT INTO order_items (order_id, product_id, product_name, unit_price_cents, quantity)
@@ -642,6 +1061,12 @@ app.post('/api/checkout', ...requireMemberMutation, (request, response) => {
       `)
       for (const item of items) {
         insertItem.run(orderId, item.productId, item.name, item.priceCents, item.quantity)
+      }
+      if (coupon) {
+        db.prepare(`
+          UPDATE coupons SET used_count = used_count + 1, updated_at = CURRENT_TIMESTAMP
+          WHERE code = ? COLLATE NOCASE
+        `).run(coupon.code)
       }
       db.prepare('DELETE FROM cart_items WHERE owner_key = ?').run(ownerKey)
     })
@@ -658,6 +1083,9 @@ app.post('/api/checkout', ...requireMemberMutation, (request, response) => {
     paymentProvider: 'mock',
     paymentStatus: 'pending',
     totalCents,
+    subtotalCents,
+    discountCents,
+    couponCode: coupon?.code || null,
     expiresAt,
     message: '測試金流：請按下「模擬完成付款」完成此筆訂單。',
   })
@@ -667,7 +1095,10 @@ app.get('/api/orders', requireAuthentication, (request, response) => {
   expirePendingOrders()
   const orders = db.prepare(`
     SELECT id, status, payment_provider AS paymentProvider,
-           total_cents AS totalCents, created_at AS createdAt, paid_at AS paidAt
+           fulfillment_status AS fulfillmentStatus,
+           total_cents AS totalCents, discount_cents AS discountCents,
+           coupon_code AS couponCode,
+           created_at AS createdAt, paid_at AS paidAt
     FROM orders WHERE user_id = ? ORDER BY created_at DESC LIMIT 50
   `).all(request.currentUser.id)
   const loadItems = db.prepare(`
@@ -681,7 +1112,7 @@ app.post('/api/orders/:id/mock-pay', ...requireMemberMutation, (request, respons
   expirePendingOrders()
   const order = db.prepare(`
     SELECT id, status, total_cents AS totalCents, expires_at AS expiresAt
-    FROM orders WHERE id = ? AND user_id = ? AND payment_provider = 'mock'
+    FROM orders WHERE id = ? AND user_id = ?
   `).get(request.params.id, request.currentUser.id)
   if (!order) {
     sendError(response, 404, '找不到此訂單。')
@@ -722,10 +1153,302 @@ app.post('/api/orders/:id/cancel', ...requireMemberMutation, (request, response)
     }
     db.prepare('UPDATE orders SET status = ? WHERE id = ? AND status = ?')
       .run('cancelled', order.id, 'pending')
+    db.prepare('UPDATE orders SET fulfillment_status = ? WHERE id = ?')
+      .run('cancelled', order.id)
   })
   cancelOrder()
   response.json({ orderId: order.id, status: 'cancelled' })
 })
+
+app.get(
+  '/api/admin/convenience',
+  requireAuthentication,
+  requireCurrentPermission('content:edit'),
+  (_request, response) => {
+    const providers = db.prepare(`
+      SELECT id, name, code, is_active AS isActive, sort_order AS sortOrder,
+             store_api_base AS storeApiBase, store_api_key AS storeApiKey,
+             payment_api_base AS paymentApiBase, payment_api_key AS paymentApiKey
+      FROM convenience_providers ORDER BY sort_order, name
+    `).all()
+    const stores = db.prepare(`
+      SELECT stores.id, stores.provider_id AS providerId, stores.name, stores.address,
+             stores.external_id AS externalId, stores.is_active AS isActive,
+             stores.sort_order AS sortOrder, providers.name AS providerName
+      FROM convenience_stores stores
+      JOIN convenience_providers providers ON providers.id = stores.provider_id
+      ORDER BY providers.sort_order, stores.sort_order, stores.name
+    `).all()
+    response.json({ providers, stores })
+  },
+)
+
+app.post(
+  '/api/admin/convenience/providers',
+  ...requireAdminMutation('content:edit'),
+  (request, response) => {
+    const name = typeof request.body?.name === 'string' ? request.body.name.trim() : ''
+    const code = typeof request.body?.code === 'string'
+      ? request.body.code.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '')
+      : ''
+    const storeApiBase = typeof request.body?.storeApiBase === 'string'
+      ? request.body.storeApiBase.trim()
+      : ''
+    const storeApiKey = typeof request.body?.storeApiKey === 'string'
+      ? request.body.storeApiKey.trim()
+      : ''
+    const paymentApiBase = typeof request.body?.paymentApiBase === 'string'
+      ? request.body.paymentApiBase.trim()
+      : ''
+    const paymentApiKey = typeof request.body?.paymentApiKey === 'string'
+      ? request.body.paymentApiKey.trim()
+      : ''
+    if (!name || name.length > 40 || code.length < 2 || code.length > 40) {
+      sendError(response, 400, '合作超商名稱或代碼格式不正確。')
+      return
+    }
+    const id = `provider-${randomUUID()}`
+    try {
+      db.prepare(`
+        INSERT INTO convenience_providers (
+          id, name, code, is_active, sort_order,
+          store_api_base, store_api_key, payment_api_base, payment_api_key
+        )
+        VALUES (?, ?, ?, 1, COALESCE((SELECT MAX(sort_order) + 1 FROM convenience_providers), 1),
+                ?, ?, ?, ?)
+      `).run(id, name, code, storeApiBase || null, storeApiKey || null, paymentApiBase || null, paymentApiKey || null)
+    } catch (error) {
+      if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+        sendError(response, 409, '合作超商代碼已存在。')
+        return
+      }
+      throw error
+    }
+    response.status(201).json(db.prepare(`
+      SELECT id, name, code, is_active AS isActive, sort_order AS sortOrder
+      FROM convenience_providers WHERE id = ?
+    `).get(id))
+  },
+)
+
+app.patch(
+  '/api/admin/convenience/providers/:id',
+  ...requireAdminMutation('content:edit'),
+  (request, response) => {
+    const provider = db.prepare('SELECT id FROM convenience_providers WHERE id = ?').get(request.params.id)
+    if (!provider) {
+      sendError(response, 404, '找不到此合作超商。')
+      return
+    }
+    const fieldValue = (key) =>
+      typeof request.body?.[key] === 'string' ? request.body[key].trim() : undefined
+    const isActive = typeof request.body?.isActive === 'boolean'
+      ? Number(request.body.isActive)
+      : undefined
+    const updates = []
+    const params = []
+    if (isActive !== undefined) {
+      updates.push('is_active = ?')
+      params.push(isActive)
+    }
+    for (const [column, key] of [
+      ['store_api_base', 'storeApiBase'],
+      ['store_api_key', 'storeApiKey'],
+      ['payment_api_base', 'paymentApiBase'],
+      ['payment_api_key', 'paymentApiKey'],
+    ]) {
+      const value = fieldValue(key)
+      if (value !== undefined) {
+        updates.push(`${column} = ?`)
+        params.push(value || null)
+      }
+    }
+    if (!updates.length) {
+      sendError(response, 400, '沒有可更新的設定。')
+      return
+    }
+    db.prepare(`UPDATE convenience_providers SET ${updates.join(', ')} WHERE id = ?`)
+      .run(...params, request.params.id)
+    response.json(db.prepare(`
+      SELECT id, name, code, is_active AS isActive, sort_order AS sortOrder,
+             store_api_base AS storeApiBase, store_api_key AS storeApiKey,
+             payment_api_base AS paymentApiBase, payment_api_key AS paymentApiKey
+      FROM convenience_providers WHERE id = ?
+    `).get(request.params.id))
+  },
+)
+
+app.delete(
+  '/api/admin/convenience/providers/:id',
+  ...requireAdminMutation('content:edit'),
+  (request, response) => {
+    const deleteProvider = db.transaction(() => {
+      db.prepare('DELETE FROM convenience_stores WHERE provider_id = ?').run(request.params.id)
+      return db.prepare('DELETE FROM convenience_providers WHERE id = ?').run(request.params.id)
+    })
+    if (!deleteProvider().changes) {
+      sendError(response, 404, '找不到此合作超商。')
+      return
+    }
+    response.json({ ok: true })
+  },
+)
+
+app.post(
+  '/api/admin/convenience/stores',
+  ...requireAdminMutation('content:edit'),
+  (request, response) => {
+    const providerId = request.body?.providerId
+    const name = typeof request.body?.name === 'string' ? request.body.name.trim() : ''
+    const address = typeof request.body?.address === 'string' ? request.body.address.trim() : ''
+    const externalId = typeof request.body?.externalId === 'string'
+      ? request.body.externalId.trim()
+      : ''
+    if (!db.prepare('SELECT id FROM convenience_providers WHERE id = ?').get(providerId)) {
+      sendError(response, 404, '找不到合作超商。')
+      return
+    }
+    if (!name || name.length > 80 || !address || address.length > 200) {
+      sendError(response, 400, '分店名稱或地址格式不正確。')
+      return
+    }
+    const id = `store-${randomUUID()}`
+    db.prepare(`
+      INSERT INTO convenience_stores (
+        id, provider_id, name, address, external_id, is_active, sort_order
+      ) VALUES (?, ?, ?, ?, ?, 1, COALESCE((
+        SELECT MAX(sort_order) + 1 FROM convenience_stores WHERE provider_id = ?
+      ), 1))
+    `).run(id, providerId, name, address, externalId || null, providerId)
+    response.status(201).json(db.prepare(`
+      SELECT id, provider_id AS providerId, name, address,
+             external_id AS externalId, is_active AS isActive
+      FROM convenience_stores WHERE id = ?
+    `).get(id))
+  },
+)
+
+app.delete(
+  '/api/admin/convenience/stores/:id',
+  ...requireAdminMutation('content:edit'),
+  (request, response) => {
+    const result = db.prepare('DELETE FROM convenience_stores WHERE id = ?').run(request.params.id)
+    if (!result.changes) {
+      sendError(response, 404, '找不到此分店。')
+      return
+    }
+    response.json({ ok: true })
+  },
+)
+
+app.get('/api/categories', (_request, response) => {
+  response.json(db.prepare(`
+    SELECT id, name, slug, sort_order AS sortOrder
+    FROM product_categories
+    WHERE is_active = 1
+    ORDER BY sort_order, name
+  `).all())
+})
+
+app.get(
+  '/api/admin/categories',
+  requireAuthentication,
+  requireCurrentPermission('products:manage'),
+  (_request, response) => {
+    response.json(db.prepare(`
+      SELECT id, name, slug, is_active AS isActive, sort_order AS sortOrder
+      FROM product_categories
+      ORDER BY sort_order, name
+    `).all())
+  },
+)
+
+app.post(
+  '/api/admin/categories',
+  ...requireAdminMutation('products:manage'),
+  (request, response) => {
+    const name = typeof request.body?.name === 'string' ? request.body.name.trim() : ''
+    const slug = typeof request.body?.slug === 'string'
+      ? request.body.slug.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-')
+      : ''
+    if (!name || name.length > 40 || !slug || slug.length > 60) {
+      sendError(response, 400, '分類名稱或代碼格式不正確。')
+      return
+    }
+    const id = `category-${randomUUID()}`
+    try {
+      db.prepare(`
+        INSERT INTO product_categories (id, name, slug, sort_order)
+        VALUES (?, ?, ?, COALESCE((SELECT MAX(sort_order) + 1 FROM product_categories), 1))
+      `).run(id, name, slug)
+    } catch (error) {
+      if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+        sendError(response, 409, '分類名稱或代碼已存在。')
+        return
+      }
+      throw error
+    }
+    response.status(201).json(db.prepare(`
+      SELECT id, name, slug, is_active AS isActive, sort_order AS sortOrder
+      FROM product_categories WHERE id = ?
+    `).get(id))
+  },
+)
+
+app.patch(
+  '/api/admin/categories/:id',
+  ...requireAdminMutation('products:manage'),
+  (request, response) => {
+    const category = db.prepare('SELECT id FROM product_categories WHERE id = ?').get(request.params.id)
+    if (!category) {
+      sendError(response, 404, '找不到此商品分類。')
+      return
+    }
+    if (typeof request.body?.isActive === 'boolean') {
+      db.prepare(`
+        UPDATE product_categories
+        SET is_active = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(Number(request.body.isActive), request.params.id)
+    }
+    if (typeof request.body?.name === 'string') {
+      const name = request.body.name.trim()
+      if (!name || name.length > 40) {
+        sendError(response, 400, '分類名稱格式不正確。')
+        return
+      }
+      try {
+        db.prepare(`
+          UPDATE product_categories SET name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
+        `).run(name, request.params.id)
+      } catch (error) {
+        if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+          sendError(response, 409, '分類名稱已存在。')
+          return
+        }
+        throw error
+      }
+    }
+    response.json(db.prepare(`
+      SELECT id, name, slug, is_active AS isActive, sort_order AS sortOrder
+      FROM product_categories WHERE id = ?
+    `).get(request.params.id))
+  },
+)
+
+app.delete(
+  '/api/admin/categories/:id',
+  ...requireAdminMutation('products:manage'),
+  (request, response) => {
+    const result = db.prepare('DELETE FROM product_categories WHERE id = ?').run(request.params.id)
+    if (!result.changes) {
+      sendError(response, 404, '找不到此商品分類。')
+      return
+    }
+    db.prepare('UPDATE products SET category_id = NULL WHERE category_id = ?').run(request.params.id)
+    response.json({ ok: true })
+  },
+)
 
 app.get('/api/admin/overview', requireAuthentication, requireCurrentPermission('dashboard:view'), (request, response) => {
   response.json({
@@ -819,6 +1542,72 @@ app.post(
       }
       throw error
     }
+  },
+)
+
+app.get(
+  '/api/admin/members/:id',
+  requireAuthentication,
+  requireCurrentPermission('users:manage'),
+  (request, response) => {
+    const member = db.prepare(`
+      SELECT users.id, users.username, users.name, users.email, users.phone,
+             users.role_id AS roleId, users.created_at AS createdAt,
+             users.is_active AS isActive, roles.label AS roleLabel, roles.level
+      FROM users JOIN roles ON roles.id = users.role_id
+      WHERE users.id = ? AND users.is_active = 1
+    `).get(request.params.id)
+    if (!member || member.level >= request.currentUser.level || member.id === request.currentUser.id) {
+      sendError(response, 404, '找不到可檢視的會員。')
+      return
+    }
+    const orders = db.prepare(`
+      SELECT id, status, fulfillment_status AS fulfillmentStatus,
+             total_cents AS totalCents, recipient_name AS recipientName,
+             recipient_phone AS recipientPhone, shipping_address AS shippingAddress,
+             coupon_code AS couponCode, discount_cents AS discountCents,
+             created_at AS createdAt, paid_at AS paidAt
+      FROM orders WHERE user_id = ? ORDER BY created_at DESC
+    `).all(member.id)
+    const withItems = db.prepare(`
+      SELECT id, product_name AS name, unit_price_cents AS unitPriceCents, quantity
+      FROM order_items WHERE order_id = ?
+    `)
+    response.json({
+      member,
+      orders: orders.map((order) => ({ ...order, items: withItems.all(order.id) })),
+    })
+  },
+)
+
+app.get(
+  '/api/admin/customers',
+  requireAuthentication,
+  requireCurrentPermission('users:manage'),
+  (request, response) => {
+    const search = typeof request.query.search === 'string' ? request.query.search.trim().toLowerCase() : ''
+    const params = []
+    const where = search
+      ? `AND (LOWER(users.name) LIKE ? OR LOWER(users.username) LIKE ? OR LOWER(COALESCE(users.email, '')) LIKE ? OR LOWER(COALESCE(users.phone, '')) LIKE ?)`
+      : ''
+    if (search) {
+      const term = `%${search}%`
+      params.push(term, term, term, term)
+    }
+    const customers = db.prepare(`
+      SELECT users.id, users.username, users.name, users.email, users.phone,
+             users.created_at AS createdAt, users.is_active AS isActive,
+             COUNT(DISTINCT orders.id) AS orderCount,
+             COALESCE(SUM(CASE WHEN orders.status = 'paid' THEN orders.total_cents ELSE 0 END), 0) AS paidAmountCents
+      FROM users
+      JOIN roles ON roles.id = users.role_id
+      LEFT JOIN orders ON orders.user_id = users.id
+      WHERE users.role_id = 'guest' ${where}
+      GROUP BY users.id
+      ORDER BY users.created_at DESC
+      LIMIT 500
+    `).all(...params)
+    response.json({ customers })
   },
 )
 
@@ -971,14 +1760,19 @@ app.get(
   requireCurrentPermission('users:manage'),
   (request, response) => {
     const members = db.prepare(`
-      SELECT users.id, users.username, users.name, users.role_id AS roleId,
+      SELECT users.id, users.username, users.name, users.email, users.phone,
+             users.role_id AS roleId, users.created_at AS createdAt,
              roles.label AS roleLabel, roles.level
       FROM users JOIN roles ON roles.id = users.role_id
-      WHERE users.is_active = 1 AND roles.level < ? AND users.id != ?
+      WHERE users.is_active = 1
+        AND users.role_id != 'guest'
+        AND roles.level < ?
+        AND users.id != ?
       ORDER BY roles.level DESC, users.name
     `).all(request.currentUser.level, request.currentUser.id)
     const assignableRoles = db.prepare(`
-      SELECT id, label, level FROM roles WHERE level < ? AND id != ?
+      SELECT id, label, level FROM roles
+      WHERE level < ? AND id != ? AND id != 'guest'
       ORDER BY level DESC, label
     `).all(request.currentUser.level, request.currentUser.roleId)
     response.json({
@@ -1161,6 +1955,10 @@ const normalizeProductInput = (body) => {
   const priceCents = body?.priceCents
   const stock = body?.stock
   const isActive = body?.isActive === undefined ? true : body.isActive
+  const categoryId = typeof body?.categoryId === 'string' ? body.categoryId : null
+  if (categoryId && !db.prepare('SELECT id FROM product_categories WHERE id = ?').get(categoryId)) {
+    throw appError(400, '指定的商品分類不存在。')
+  }
   const safeImage =
     image.startsWith('/uploads/') ||
     (() => {
@@ -1185,7 +1983,7 @@ const normalizeProductInput = (body) => {
   ) {
     throw appError(400, '商品名稱、價格、庫存或 HTTPS 圖片網址格式不正確。')
   }
-  return { name, description, image, priceCents, stock, isActive }
+  return { name, description, image, priceCents, stock, isActive, categoryId }
 }
 
 app.get('/api/admin/products', requireAuthentication, requireCurrentPermission('products:manage'), (_request, response) => {
@@ -1199,8 +1997,8 @@ app.post(
     const product = normalizeProductInput(request.body)
     const id = `product-${randomUUID()}`
     db.prepare(`
-      INSERT INTO products (id, name, description, price_cents, image, stock, is_active)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO products (id, name, description, price_cents, image, stock, is_active, category_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       product.name,
@@ -1209,6 +2007,7 @@ app.post(
       product.image,
       product.stock,
       Number(product.isActive),
+      product.categoryId,
     )
     response.status(201).json(db.prepare(`SELECT ${productFields} FROM products WHERE id = ?`).get(id))
   },
@@ -1222,7 +2021,7 @@ app.patch(
     const updateProduct = db.transaction(() => {
       const result = db.prepare(`
         UPDATE products
-        SET name = ?, description = ?, price_cents = ?, image = ?, stock = ?, is_active = ?,
+        SET name = ?, description = ?, price_cents = ?, image = ?, stock = ?, is_active = ?, category_id = ?,
             updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
       `).run(
@@ -1232,6 +2031,7 @@ app.patch(
         product.image,
         product.stock,
         Number(product.isActive),
+        product.categoryId,
         request.params.id,
       )
       if (result.changes && !product.isActive) {
@@ -1269,6 +2069,196 @@ app.delete(
   },
 )
 
+app.get(
+  '/api/admin/orders',
+  requireAuthentication,
+  requireCurrentPermission('sales:view'),
+  (request, response) => {
+    const status = typeof request.query.status === 'string' ? request.query.status : ''
+    const search = typeof request.query.search === 'string' ? request.query.search.trim().toLowerCase() : ''
+    const allowedStatuses = ['placed', 'shipped', 'completed', 'return_requested', 'returned', 'cancelled']
+    const conditions = []
+    const params = []
+    if (allowedStatuses.includes(status)) {
+      conditions.push('orders.fulfillment_status = ?')
+      params.push(status)
+    }
+    if (search) {
+      conditions.push(`(
+        LOWER(orders.id) LIKE ? OR LOWER(users.name) LIKE ? OR LOWER(users.username) LIKE ?
+        OR LOWER(orders.recipient_name) LIKE ? OR LOWER(orders.recipient_phone) LIKE ?
+      )`)
+      const term = `%${search}%`
+      params.push(term, term, term, term, term)
+    }
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
+    const orders = db.prepare(`
+      SELECT orders.id, orders.status, orders.fulfillment_status AS fulfillmentStatus,
+             orders.total_cents AS totalCents, orders.discount_cents AS discountCents,
+             orders.coupon_code AS couponCode, orders.recipient_name AS recipientName,
+             orders.recipient_phone AS recipientPhone, orders.shipping_address AS shippingAddress,
+             orders.created_at AS createdAt, orders.paid_at AS paidAt,
+             users.id AS customerId, users.name AS customerName, users.username AS customerUsername
+      FROM orders JOIN users ON users.id = orders.user_id
+      ${where}
+      ORDER BY orders.created_at DESC
+      LIMIT 500
+    `).all(...params)
+    const itemQuery = db.prepare(`
+      SELECT product_id AS productId, product_name AS name,
+             unit_price_cents AS unitPriceCents, quantity
+      FROM order_items WHERE order_id = ?
+    `)
+    response.json({
+      statuses: allowedStatuses,
+      orders: orders.map((order) => ({ ...order, items: itemQuery.all(order.id) })),
+    })
+  },
+)
+
+app.patch(
+  '/api/admin/orders/:id/status',
+  ...requireAdminMutation('sales:view'),
+  (request, response) => {
+    const fulfillmentStatus = request.body?.fulfillmentStatus
+    const allowedStatuses = ['placed', 'shipped', 'completed', 'return_requested', 'returned', 'cancelled']
+    if (!allowedStatuses.includes(fulfillmentStatus)) {
+      sendError(response, 400, '訂單狀態格式不正確。')
+      return
+    }
+    const order = db.prepare('SELECT id FROM orders WHERE id = ?').get(request.params.id)
+    if (!order) {
+      sendError(response, 404, '找不到此訂單。')
+      return
+    }
+    db.prepare(`
+      UPDATE orders
+      SET fulfillment_status = ?
+      WHERE id = ?
+    `).run(fulfillmentStatus, request.params.id)
+    response.json({ id: request.params.id, fulfillmentStatus })
+  },
+)
+
+app.get(
+  '/api/admin/orders/:id',
+  requireAuthentication,
+  requireCurrentPermission('sales:view'),
+  (request, response) => {
+    const order = db.prepare(`
+      SELECT orders.id, orders.status, orders.fulfillment_status AS fulfillmentStatus,
+             orders.payment_provider AS paymentProvider, orders.total_cents AS totalCents,
+             orders.discount_cents AS discountCents, orders.coupon_code AS couponCode,
+             orders.delivery_method AS deliveryMethod, orders.payment_method AS paymentMethod,
+             orders.convenience_store AS convenienceStore,
+             orders.recipient_name AS recipientName, orders.recipient_phone AS recipientPhone,
+             orders.shipping_address AS shippingAddress, orders.created_at AS createdAt,
+             orders.paid_at AS paidAt, orders.expires_at AS expiresAt,
+             users.id AS customerId, users.username AS customerUsername,
+             users.name AS customerName, users.email AS customerEmail, users.phone AS customerPhone
+      FROM orders JOIN users ON users.id = orders.user_id
+      WHERE orders.id = ?
+    `).get(request.params.id)
+    if (!order) {
+      sendError(response, 404, '找不到此訂單。')
+      return
+    }
+    const items = db.prepare(`
+      SELECT product_id AS productId, product_name AS name,
+             unit_price_cents AS unitPriceCents, quantity
+      FROM order_items WHERE order_id = ?
+    `).all(order.id)
+    response.json({ ...order, items })
+  },
+)
+
+app.get(
+  '/api/admin/coupons',
+  requireAuthentication,
+  requireCurrentPermission('coupons:manage'),
+  (_request, response) => {
+    response.json(db.prepare(`
+      SELECT id, code, type, value, expires_at AS expiresAt,
+             usage_limit AS usageLimit, used_count AS usedCount,
+             is_active AS isActive, created_at AS createdAt
+      FROM coupons ORDER BY created_at DESC
+    `).all())
+  },
+)
+
+app.post(
+  '/api/admin/coupons',
+  ...requireAdminMutation('coupons:manage'),
+  (request, response) => {
+    const code = normalizeCouponCode(request.body?.code)
+    const type = request.body?.type
+    const value = request.body?.value
+    const expiresAt = typeof request.body?.expiresAt === 'string'
+      ? request.body.expiresAt.trim()
+      : ''
+    const usageLimit = request.body?.usageLimit
+    if (
+      !/^[A-Z0-9_-]{3,40}$/.test(code) ||
+      !['fixed', 'percent'].includes(type) ||
+      !Number.isInteger(value) ||
+      value <= 0 ||
+      (type === 'fixed' && value > 10_000_000) ||
+      (type === 'percent' && value > 100) ||
+      !Number.isInteger(usageLimit) ||
+      usageLimit < 0 ||
+      usageLimit > 1_000_000 ||
+      (expiresAt && !Number.isFinite(new Date(expiresAt).getTime()))
+    ) {
+      sendError(response, 400, '優惠序號、折扣類型、數值或失效日期格式不正確。')
+      return
+    }
+    const id = `coupon-${randomUUID()}`
+    try {
+      db.prepare(`
+        INSERT INTO coupons (id, code, type, value, expires_at, usage_limit)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(id, code, type, value, expiresAt || null, usageLimit)
+    } catch (error) {
+      if (String(error.message).includes('UNIQUE')) {
+        sendError(response, 409, '此優惠序號已存在。')
+        return
+      }
+      throw error
+    }
+    response.status(201).json(db.prepare(`
+      SELECT id, code, type, value, expires_at AS expiresAt,
+             usage_limit AS usageLimit, used_count AS usedCount,
+             is_active AS isActive, created_at AS createdAt
+      FROM coupons WHERE id = ?
+    `).get(id))
+  },
+)
+
+app.patch(
+  '/api/admin/coupons/:id',
+  ...requireAdminMutation('coupons:manage'),
+  (request, response) => {
+    const isActive = request.body?.isActive
+    if (typeof isActive !== 'boolean') {
+      sendError(response, 400, '啟用狀態格式不正確。')
+      return
+    }
+    const result = db.prepare(`
+      UPDATE coupons SET is_active = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
+    `).run(Number(isActive), request.params.id)
+    if (!result.changes) {
+      sendError(response, 404, '找不到此優惠序號。')
+      return
+    }
+    response.json(db.prepare(`
+      SELECT id, code, type, value, expires_at AS expiresAt,
+             usage_limit AS usageLimit, used_count AS usedCount,
+             is_active AS isActive, created_at AS createdAt
+      FROM coupons WHERE id = ?
+    `).get(request.params.id))
+  },
+)
+
 app.get('/api/admin/sales', requireAuthentication, requireCurrentPermission('sales:view'), (_request, response) => {
   expirePendingOrders()
   const summary = db.prepare(`
@@ -1293,6 +2283,7 @@ app.get('/api/admin/sales', requireAuthentication, requireCurrentPermission('sal
   `).all()
   const recentOrders = db.prepare(`
     SELECT orders.id, orders.status, orders.total_cents AS totalCents,
+           orders.fulfillment_status AS fulfillmentStatus,
            orders.created_at AS createdAt, users.name AS customerName,
            COUNT(order_items.id) AS lineCount,
            COALESCE(SUM(order_items.quantity), 0) AS units

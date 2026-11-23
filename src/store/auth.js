@@ -81,10 +81,26 @@ export const useAuthStore = defineStore('auth', () => {
     initialized.value = true
   }
 
-  const register = async ({ username, name, password }) => {
-    const session = await apiRequest('/api/member/register', {
+  const register = async ({ username, name, password, phone }) => {
+    return apiRequest('/api/member/register', {
       method: 'POST',
-      body: JSON.stringify({ username, name, password }),
+      body: JSON.stringify({ username, name, password, phone }),
+    })
+  }
+
+  const verifyRegistrationCode = async ({ email, code }) => {
+    const session = await apiRequest('/api/member/verify-code', {
+      method: 'POST',
+      body: JSON.stringify({ email, code }),
+    })
+    applySession(session)
+    initialized.value = true
+  }
+
+  const verifyRegistrationLink = async (token) => {
+    const session = await apiRequest('/api/member/verify-link', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
     })
     applySession(session)
     initialized.value = true
@@ -217,6 +233,8 @@ export const useAuthStore = defineStore('auth', () => {
     initialize,
     login,
     register,
+    verifyRegistrationCode,
+    verifyRegistrationLink,
     logout,
     hasPermission,
     getRole,

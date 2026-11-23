@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { apiRequest } from '../lib/api'
 import { useAuthStore } from '../store/auth'
@@ -14,17 +14,43 @@ const mode = ref('login')
 const username = ref('')
 const name = ref('')
 const password = ref('')
+const phone = ref('')
 const errorMessage = ref('')
 const notice = ref('')
 const submitting = ref(false)
 const orders = ref([])
+const pendingEmail = ref('')
+const verificationCode = ref('')
+const profileName = ref(auth.user?.name || '')
+const profileEmail = ref(auth.user?.email || '')
+const profilePhone = ref(auth.user?.phone || '')
+const profileAddress = ref(auth.user?.address || '')
+watch(
+  () => auth.user,
+  (user) => {
+    profileName.value = user?.name || ''
+    profileEmail.value = user?.email || ''
+    profilePhone.value = user?.phone || ''
+    profileAddress.value = user?.address || ''
+  },
+  { immediate: true },
+)
 const money = (cents) =>
   new Intl.NumberFormat('zh-TW', {
     style: 'currency',
     currency: 'TWD',
     maximumFractionDigits: 0,
   }).format(cents / 100)
-const statusLabel = { pending: '待付款', paid: '已付款', cancelled: '已取消' }
+const statusLabel = {
+  pending: '待付款',
+  placed: '已下單',
+  shipped: '已出貨',
+  completed: '已完成',
+  return_requested: '退貨申請',
+  returned: '退貨完成',
+  cancelled: '已取消',
+  paid: '已付款',
+}
 
 const redirectAfterLogin = () => {
   const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/shop'
@@ -37,6 +63,23 @@ const loadOrders = async () => {
 }
 
 onMounted(() => {
+  const verificationToken = typeof route.query.verify === 'string' ? route.query.verify : ''
+  if (verificationToken) {
+    submitting.value = true
+    auth.verifyRegistrationLink(verificationToken)
+      .then(async () => {
+        notice.value = '信箱驗證完成，會員註冊已成功。'
+        await cart.load()
+        await loadOrders()
+        await router.replace(redirectAfterLogin())
+      })
+      .catch((error) => {
+        errorMessage.value = error instanceof Error ? error.message : '驗證連結無效或已失效。'
+      })
+      .finally(() => {
+        submitting.value = false
+      })
+  }
   if (auth.user) {
     cart.load().catch((error) => {
       errorMessage.value = error instanceof Error ? error.message : '無法載入購物車。'
@@ -53,8 +96,16 @@ const authenticate = async () => {
   notice.value = ''
   try {
     if (mode.value === 'register') {
-      await auth.register({ username: username.value, name: name.value, password: password.value })
-      notice.value = '會員註冊成功，已自動登入。'
+      const result = await auth.register({
+        username: username.value,
+        name: name.value,
+        password: password.value,
+        phone: phone.value,
+      })
+      pendingEmail.value = result.email
+      verificationCode.value = ''
+      notice.value = '驗證郵件已寄出，請輸入信箱中的 6 位數驗證碼，或點擊驗證連結。'
+      return
     } else {
       await auth.login(username.value, password.value)
       notice.value = '登入成功。'
@@ -64,6 +115,27 @@ const authenticate = async () => {
     await router.push(redirectAfterLogin())
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '會員登入失敗。'
+  } finally {
+    submitting.value = false
+  }
+}
+
+const verifyRegistrationCode = async () => {
+  submitting.value = true
+  errorMessage.value = ''
+  try {
+    await auth.verifyRegistrationCode({
+      email: pendingEmail.value,
+      code: verificationCode.value,
+    })
+    pendingEmail.value = ''
+    verificationCode.value = ''
+    notice.value = '信箱驗證完成，會員註冊已成功。'
+    await cart.load()
+    await loadOrders()
+    await router.push(redirectAfterLogin())
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '驗證碼失敗。'
   } finally {
     submitting.value = false
   }
@@ -96,6 +168,28 @@ const cancelOrder = async (order) => {
     errorMessage.value = error instanceof Error ? error.message : '取消訂單失敗。'
   }
 }
+
+const saveProfile = async () => {
+  submitting.value = true
+  try {
+    const data = await apiRequest('/api/member/profile', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        name: profileName.value,
+        email: profileEmail.value,
+        phone: profilePhone.value,
+        address: profileAddress.value,
+      }),
+    })
+    auth.user = data.user
+    notice.value = '個人資料已更新。'
+    errorMessage.value = ''
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '個人資料更新失敗。'
+  } finally {
+    submitting.value = false
+  }
+}
 </script>
 
 <template>
@@ -111,7 +205,22 @@ const cancelOrder = async (order) => {
     </header>
 
     <section class="account-main">
-      <section v-if="!auth.user && isShowcaseMode" class="auth-card member-auth-card">
+      <section v-if="pendingEmail && !auth.user" class="auth-card member-auth-card verification-card">
+        <div class="auth-header">
+          <span class="eyebrow">EMAIL VERIFICATION</span>
+          <h1>驗證您的 Email</h1>
+          <p class="auth-description">驗證郵件已寄至 <strong>{{ pendingEmail }}</strong>，請輸入 6 位數驗證碼；也可直接點擊郵件中的驗證連結。</p>
+        </div>
+        <form class="login-form" @submit.prevent="verifyRegistrationCode">
+          <label class="form-field"><span>驗證碼</span><input v-model.trim="verificationCode" required inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" placeholder="例如 123456" /></label>
+          <p v-if="errorMessage" class="error-banner" role="alert">{{ errorMessage }}</p>
+          <p v-if="notice" class="notice-banner" role="status">{{ notice }}</p>
+          <button class="primary-btn login-btn" type="submit" :disabled="submitting">{{ submitting ? '驗證中…' : '確認驗證碼' }}</button>
+        </form>
+        <button class="account-switch-link" type="button" @click="pendingEmail = ''; verificationCode = ''">返回註冊 / 登入</button>
+      </section>
+
+      <section v-else-if="!auth.user && isShowcaseMode" class="auth-card member-auth-card">
         <div class="auth-header">
           <span class="eyebrow">GOODDAY MEMBERS</span>
           <h1>會員中心</h1>
@@ -132,7 +241,8 @@ const cancelOrder = async (order) => {
         </div>
         <form class="login-form" @submit.prevent="authenticate">
           <label v-if="mode === 'register'" class="form-field"><span>姓名</span><input v-model.trim="name" required maxlength="60" autocomplete="name" /></label>
-          <label class="form-field"><span>帳號</span><input v-model.trim="username" required minlength="3" maxlength="30" autocomplete="username" /></label>
+          <label v-if="mode === 'register'" class="form-field"><span>聯絡電話</span><input v-model.trim="phone" maxlength="24" autocomplete="tel" /></label>
+          <label class="form-field"><span>電子郵件帳號</span><input v-model.trim="username" required type="email" maxlength="120" autocomplete="username" /></label>
           <label class="form-field">
             <span>密碼 {{ mode === 'register' ? '（至少 10 個字元）' : '' }}</span>
             <input v-model="password" type="password" required :minlength="mode === 'register' ? 10 : 1" maxlength="200" :autocomplete="mode === 'register' ? 'new-password' : 'current-password'" />
@@ -152,13 +262,23 @@ const cancelOrder = async (order) => {
         </div>
         <p v-if="notice" class="notice-banner" role="status">{{ notice }}</p>
         <p v-if="errorMessage" class="error-banner" role="alert">{{ errorMessage }}</p>
+        <section class="dashboard-card member-profile-card">
+          <div class="card-heading"><div><span class="section-kicker">PROFILE SETTINGS</span><h2>個人資料</h2></div></div>
+          <form class="member-profile-form" @submit.prevent="saveProfile">
+            <label class="form-field"><span>姓名</span><input v-model.trim="profileName" required maxlength="60" autocomplete="name" /></label>
+            <label class="form-field"><span>電子郵件</span><input v-model.trim="profileEmail" type="email" maxlength="120" autocomplete="email" /></label>
+            <label class="form-field"><span>聯絡電話</span><input v-model.trim="profilePhone" maxlength="24" autocomplete="tel" /></label>
+            <label class="form-field member-address-field"><span>常用地址</span><input v-model.trim="profileAddress" maxlength="300" autocomplete="street-address" /></label>
+            <button class="store-primary-button" type="submit" :disabled="submitting">儲存個人資料 <span>→</span></button>
+          </form>
+        </section>
         <section class="member-orders">
           <div class="card-heading"><div><span class="section-kicker">ORDER HISTORY</span><h2>我的訂單</h2></div><router-link to="/shop" class="text-link">繼續購物 →</router-link></div>
           <p v-if="!orders.length" class="shop-empty-state">目前還沒有訂單。</p>
           <article v-for="order in orders" :key="order.id" class="member-order-card">
             <div class="member-order-heading">
               <div><strong>{{ order.id }}</strong><small>{{ new Date(order.createdAt).toLocaleString('zh-TW') }}</small></div>
-              <span class="order-status" :class="`status-${order.status}`">{{ statusLabel[order.status] }}</span>
+              <span class="order-status" :class="`status-${order.fulfillmentStatus || order.status}`">{{ statusLabel[order.fulfillmentStatus || order.status] }}</span>
             </div>
             <div v-for="item in order.items" :key="item.name" class="member-order-item">
               <span>{{ item.name }} × {{ item.quantity }}</span><strong>{{ money(item.unitPriceCents * item.quantity) }}</strong>

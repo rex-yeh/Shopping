@@ -14,6 +14,19 @@ const pendingOrder = ref(null)
 const notice = ref('')
 const errorMessage = ref('')
 const submitting = ref(false)
+const couponCode = ref('')
+const discountCents = ref(0)
+const appliedCoupon = ref('')
+const deliveryMethod = ref('home')
+const paymentMethod = ref('home_cod')
+const convenienceStore = ref('')
+const convenienceProviders = ref([])
+const convenienceProvider = ref('')
+const convenienceStores = ref([])
+const storeSearch = ref('')
+const memberAddress = ref(auth.user?.address || '')
+const manualStoreAddress = ref('')
+const mapLocation = ref(null)
 const money = (cents) =>
   new Intl.NumberFormat('zh-TW', {
     style: 'currency',
@@ -21,11 +34,94 @@ const money = (cents) =>
     maximumFractionDigits: 0,
   }).format(cents / 100)
 const canCheckout = computed(() => Boolean(auth.user))
+const totalCents = computed(() => Math.max(0, cart.totalCents - discountCents.value))
+const storeMapUrl = computed(() => {
+  if (mapLocation.value) {
+    const lat = mapLocation.value.lat
+    const lng = mapLocation.value.lng
+    return `https://www.openstreetmap.org/export/embed.html?bbox=${lng - 0.025},${lat - 0.018},${lng + 0.025},${lat + 0.018}&layer=mapnik&marker=${lat},${lng}`
+  }
+  return 'https://www.openstreetmap.org/export/embed.html?bbox=121.48,25.03,121.60,25.08&layer=mapnik&marker=25.0478,121.5170'
+})
+
+const selectDelivery = (method) => {
+  deliveryMethod.value = method
+  paymentMethod.value = method === 'convenience' ? 'convenience_cod' : 'home_cod'
+}
+
+const searchStoresByAddress = async () => {
+  const address = memberAddress.value || manualStoreAddress.value
+  if (!address) {
+    errorMessage.value = '請輸入取貨地址。'
+    return
+  }
+  try {
+    const data = await apiRequest(`/api/maps/geocode?address=${encodeURIComponent(address)}`)
+    mapLocation.value = data.location
+    if (convenienceProvider.value) await loadConvenienceStores()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '地址定位失敗。'
+  }
+}
+
+const loadConvenienceStores = async () => {
+  if (!convenienceProvider.value) {
+    convenienceStores.value = []
+    convenienceStore.value = ''
+    return
+  }
+  const params = new URLSearchParams({ provider: convenienceProvider.value })
+  if (storeSearch.value.trim()) params.set('search', storeSearch.value.trim())
+  const lookupAddress = memberAddress.value || manualStoreAddress.value
+  if (lookupAddress) params.set('address', lookupAddress)
+  if (mapLocation.value) {
+    params.set('lat', String(mapLocation.value.lat))
+    params.set('lng', String(mapLocation.value.lng))
+  }
+  const data = await apiRequest(`/api/convenience/stores?${params}`)
+  convenienceStores.value = data.stores
+  if (!convenienceStores.value.some((store) => store.name === convenienceStore.value)) {
+    convenienceStore.value = ''
+  }
+}
+
+const applyCoupon = async () => {
+  try {
+    const result = await apiRequest('/api/coupons/validate', {
+      method: 'POST',
+      body: JSON.stringify({ code: couponCode.value }),
+    })
+    appliedCoupon.value = result.code
+    discountCents.value = result.discountCents
+    notice.value = `優惠序號 ${result.code} 已套用，折抵 ${money(result.discountCents)}。`
+    errorMessage.value = ''
+  } catch (error) {
+    appliedCoupon.value = ''
+    discountCents.value = 0
+    errorMessage.value = error instanceof Error ? error.message : '優惠序號無效。'
+    notice.value = ''
+  }
+}
 
 onMounted(() => {
   cart.load().catch((error) => {
     errorMessage.value = error instanceof Error ? error.message : '無法載入購物車。'
   })
+  apiRequest('/api/convenience/providers')
+    .then((data) => {
+      convenienceProviders.value = data.providers
+    })
+    .catch((error) => {
+      errorMessage.value = error instanceof Error ? error.message : '無法載入合作超商。'
+    })
+  if (memberAddress.value) {
+    apiRequest(`/api/maps/geocode?address=${encodeURIComponent(memberAddress.value)}`)
+      .then((data) => {
+        mapLocation.value = data.location
+        if (convenienceProvider.value) loadConvenienceStores()
+      })
+      .catch(() => {})
+  }
 })
 
 const setQuantity = async (item, quantity) => {
@@ -52,6 +148,10 @@ const checkout = async () => {
         recipientName: recipientName.value,
         recipientPhone: recipientPhone.value,
         shippingAddress: shippingAddress.value,
+        couponCode: appliedCoupon.value,
+        deliveryMethod: deliveryMethod.value,
+        paymentMethod: paymentMethod.value,
+        convenienceStore: convenienceStore.value,
       }),
     })
     await cart.load()
@@ -143,13 +243,49 @@ const completePayment = async () => {
           <span class="section-kicker">ORDER SUMMARY</span>
           <h2>訂單摘要</h2>
           <div class="cart-summary-row"><span>商品小計</span><strong>{{ money(cart.totalCents) }}</strong></div>
+          <div v-if="discountCents" class="cart-summary-row"><span>優惠折抵</span><strong>-{{ money(discountCents) }}</strong></div>
           <div class="cart-summary-row"><span>運費</span><strong>免運</strong></div>
-          <div class="cart-summary-total"><span>總計</span><strong>{{ money(cart.totalCents) }}</strong></div>
+          <div class="cart-summary-total"><span>總計</span><strong>{{ money(totalCents) }}</strong></div>
           <template v-if="canCheckout">
             <form class="checkout-form" @submit.prevent="checkout">
+              <div class="coupon-checkout-row">
+                <label class="form-field"><span>優惠序號</span><input v-model.trim="couponCode" maxlength="40" placeholder="輸入序號" /></label>
+                <button class="store-secondary-button" type="button" :disabled="!couponCode" @click="applyCoupon">套用</button>
+              </div>
+              <fieldset class="checkout-option-group">
+                <legend>配送方式</legend>
+                <label><input type="radio" name="delivery" value="home" :checked="deliveryMethod === 'home'" @change="selectDelivery('home')" /> 宅配到府</label>
+                <label><input type="radio" name="delivery" value="convenience" :checked="deliveryMethod === 'convenience'" @change="selectDelivery('convenience')" /> 超商取貨</label>
+              </fieldset>
+              <fieldset v-if="deliveryMethod === 'convenience'" class="checkout-option-group">
+                <legend>選擇超商</legend>
+                <select v-model="convenienceProvider" required @change="loadConvenienceStores">
+                  <option value="" disabled>請選擇超商</option>
+                  <option v-for="provider in convenienceProviders" :key="provider.id" :value="provider.code">{{ provider.name }}</option>
+                </select>
+                <div v-if="!memberAddress" class="store-address-search">
+                  <input v-model.trim="manualStoreAddress" placeholder="輸入取貨地址，例如台北市信義區..." maxlength="300" />
+                  <button class="store-secondary-button" type="button" @click="searchStoresByAddress">搜尋附近門市</button>
+                </div>
+                <input v-model="storeSearch" placeholder="搜尋門市名稱或地址" @input="loadConvenienceStores" />
+                <select v-model="convenienceStore" required :disabled="!convenienceProvider">
+                  <option value="" disabled>請選擇取貨門市</option>
+                  <option v-for="store in convenienceStores" :key="store.id" :value="store.name">{{ store.name }} — {{ store.address }}</option>
+                </select>
+                <div class="store-map-panel">
+                  <iframe :src="storeMapUrl" title="附近超商分店地圖" loading="lazy" referrerpolicy="no-referrer" />
+                  <small>{{ memberAddress ? `預設依會員地址：${memberAddress}` : (manualStoreAddress ? `依手動地址：${manualStoreAddress}` : '未填地址時請手動輸入取貨地址') }}</small>
+                </div>
+                <label class="checkout-payment-option"><input type="radio" name="payment" value="convenience_cod" v-model="paymentMethod" /> 超商貨到付款</label>
+              </fieldset>
+              <fieldset v-else class="checkout-option-group">
+                <legend>付款方式</legend>
+                <label><input type="radio" name="payment" value="credit_card" v-model="paymentMethod" /> 信用卡付款</label>
+                <label><input type="radio" name="payment" value="home_cod" v-model="paymentMethod" /> 宅配貨到付款</label>
+              </fieldset>
               <label class="form-field"><span>收件人</span><input v-model.trim="recipientName" required maxlength="60" autocomplete="name" /></label>
               <label class="form-field"><span>聯絡電話</span><input v-model.trim="recipientPhone" required maxlength="24" autocomplete="tel" /></label>
-              <label class="form-field"><span>配送地址</span><textarea v-model.trim="shippingAddress" required minlength="5" maxlength="300" rows="2" autocomplete="street-address" /></label>
+              <label v-if="deliveryMethod === 'home'" class="form-field"><span>配送地址</span><textarea v-model.trim="shippingAddress" required minlength="5" maxlength="300" rows="2" autocomplete="street-address" /></label>
               <button class="store-primary-button" type="submit" :disabled="submitting">
                 {{ submitting ? '建立訂單中…' : '建立訂單並前往測試付款' }} <span>→</span>
               </button>
