@@ -694,8 +694,13 @@ app.post('/api/auth/logout', requireAuthentication, (request, response, next) =>
 app.get('/api/slides', (_request, response) => {
   response.json(
     db.prepare(`
-      SELECT id, eyebrow, title, description, image, action
-      FROM slides ORDER BY position
+      SELECT slides.id, slides.eyebrow, slides.title, slides.description,
+             slides.image, slides.action, slides.category_id AS categoryId,
+             product_categories.slug AS categorySlug,
+             product_categories.name AS categoryName
+      FROM slides
+      LEFT JOIN product_categories ON product_categories.id = slides.category_id
+      ORDER BY slides.position
     `).all(),
   )
 })
@@ -1847,8 +1852,9 @@ app.post(
 app.get('/api/admin/slides', requireAuthentication, requireCurrentPermission('content:edit'), (_request, response) => {
   response.json(
     db.prepare(`
-      SELECT id, eyebrow, title, description, image, action
-      FROM slides ORDER BY position
+      SELECT slides.id, slides.eyebrow, slides.title, slides.description,
+             slides.image, slides.action, slides.category_id AS categoryId
+      FROM slides ORDER BY slides.position
     `).all(),
   )
 })
@@ -1873,6 +1879,9 @@ app.put(
           typeof slide.image !== 'string' ||
           !slide.image.trim() ||
           typeof slide.action !== 'string' ||
+          (slide.categoryId !== undefined &&
+            slide.categoryId !== null &&
+            typeof slide.categoryId !== 'string') ||
           slide.title.length > 100 ||
           slide.description.length > 300 ||
           slide.eyebrow.length > 80 ||
@@ -1885,6 +1894,18 @@ app.put(
     }
     if (new Set(slides.map((slide) => slide.id)).size !== slides.length) {
       sendError(response, 400, '輪播項目 ID 不可重複。')
+      return
+    }
+    const categoryIds = slides
+      .map((slide) => slide.categoryId)
+      .filter((categoryId) => typeof categoryId === 'string' && categoryId)
+    if (
+      categoryIds.some(
+        (categoryId) =>
+          !db.prepare('SELECT id FROM product_categories WHERE id = ? AND is_active = 1').get(categoryId),
+      )
+    ) {
+      sendError(response, 400, '輪播跳轉分類不存在或已隱藏。')
       return
     }
     const isAllowedImage = (image) =>
@@ -1904,8 +1925,9 @@ app.put(
     const saveSlides = db.transaction(() => {
       db.prepare('DELETE FROM slides').run()
       const insertSlide = db.prepare(`
-        INSERT INTO slides (id, position, eyebrow, title, description, image, action)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO slides (
+          id, position, eyebrow, title, description, image, action, category_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `)
       slides.forEach((slide, position) =>
         insertSlide.run(
@@ -1916,6 +1938,7 @@ app.put(
           slide.description.trim(),
           slide.image,
           slide.action.trim(),
+          slide.categoryId || null,
         ),
       )
     })
@@ -2046,6 +2069,34 @@ app.patch(
     response.json(
       db.prepare(`SELECT ${productFields} FROM products WHERE id = ?`).get(request.params.id),
     )
+  },
+)
+
+app.patch(
+  '/api/admin/products/:id/status',
+  ...requireAdminMutation('products:manage'),
+  (request, response) => {
+    const isActive = request.body?.isActive
+    if (typeof isActive !== 'boolean') {
+      sendError(response, 400, '商品上架狀態格式不正確。')
+      return
+    }
+    const updateStatus = db.transaction(() => {
+      const result = db.prepare(`
+        UPDATE products
+        SET is_active = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(Number(isActive), request.params.id)
+      if (result.changes && !isActive) {
+        db.prepare('DELETE FROM cart_items WHERE product_id = ?').run(request.params.id)
+      }
+      return result.changes
+    })
+    if (!updateStatus()) {
+      sendError(response, 404, '找不到此商品。')
+      return
+    }
+    response.json(db.prepare(`SELECT ${productFields} FROM products WHERE id = ?`).get(request.params.id))
   },
 )
 

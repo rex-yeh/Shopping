@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { apiRequest } from '../lib/api'
+import AdminDataTable from '../components/AdminDataTable.vue'
 import { useAuthStore } from '../store/auth'
 import { useSiteStore } from '../store/site'
 
@@ -16,15 +17,11 @@ const overview = ref(null)
 const products = ref([])
 const categories = ref([])
 const categoryDraft = ref({ name: '', slug: '' })
+const showCategoryEditor = ref(false)
 const sales = ref(null)
 const coupons = ref([])
 const orders = ref([])
 const customers = ref([])
-const customerSearch = ref('')
-const orderPage = ref(1)
-const customerPage = ref(1)
-const staffPage = ref(1)
-const dataTableSize = 20
 const convenienceData = ref({ providers: [], stores: [] })
 const convenienceProviderDraft = ref({
   name: '',
@@ -37,10 +34,10 @@ const convenienceProviderDraft = ref({
 const convenienceStoreDraft = ref({ providerId: '', name: '', address: '', externalId: '' })
 const orderStatuses = ref([])
 const orderStatusFilter = ref('')
-const orderSearch = ref('')
 const selectedOrder = ref(null)
 const selectedMember = ref(null)
 const editingProductId = ref('')
+const showProductEditor = ref(false)
 const productDraft = ref({ name: '', description: '', price: '', image: '', stock: 0, isActive: true, categoryId: '' })
 const couponDraft = ref({ code: '', type: 'fixed', value: '', expiresAt: '', usageLimit: 0 })
 const slideDrafts = ref([])
@@ -50,33 +47,52 @@ const selectedPermissions = ref([])
 const newRole = ref({ label: '', level: '' })
 const newPermission = ref({ id: '', label: '', groupId: '' })
 const permissionNameDrafts = ref({})
-const newSlide = ref({ title: '', description: '', image: '' })
+const newSlide = ref({ title: '', description: '', image: '', categoryId: '' })
 const darkTheme = ref(localStorage.getItem('goodday-admin-theme') !== 'light')
 
-const navigation = [
-  { id: 'overview', label: '營運總覽', permission: 'dashboard:view', icon: '⌂' },
-  { id: 'products', label: '商品管理', permission: 'products:manage', icon: '◇' },
-  { id: 'coupons', label: '優惠序號', permission: 'coupons:manage', icon: '％' },
-  { id: 'orders', label: '訂單管理', permission: 'sales:view', icon: '▤' },
-  { id: 'sales', label: '銷售追蹤', permission: 'sales:view', icon: '↗' },
-  { id: 'slides', label: '首頁輪播', permission: 'content:edit', icon: '▧' },
-  { id: 'convenience', label: '合作超商', permission: 'content:edit', icon: '店' },
-  { id: 'customers', label: '會員管理', permission: 'users:manage', icon: '♙' },
-  { id: 'members', label: '成員管理', permission: 'users:manage', icon: '♧' },
-  { id: 'roles', label: '角色與權限', permission: 'roles:manage', icon: '⌘' },
+const navigationGroups = [
+  {
+    label: '營運總覽',
+    items: [{ id: 'overview', label: '營運總覽', permission: 'dashboard:view', icon: '⌂' }],
+  },
+  {
+    label: '商品與訂單',
+    items: [
+      { id: 'products', label: '商品管理', permission: 'products:manage', icon: '◇' },
+      { id: 'categories', label: '商品分類', permission: 'products:manage', icon: '▦' },
+      { id: 'orders', label: '訂單管理', permission: 'sales:view', icon: '▤' },
+      { id: 'sales', label: '銷售追蹤', permission: 'sales:view', icon: '↗' },
+      { id: 'coupons', label: '優惠序號', permission: 'coupons:manage', icon: '％' },
+    ],
+  },
+  {
+    label: '前台內容',
+    items: [
+      { id: 'slides', label: '首頁輪播', permission: 'content:edit', icon: '▧' },
+      { id: 'convenience', label: '合作超商', permission: 'content:edit', icon: '店' },
+    ],
+  },
+  {
+    label: '會員與權限',
+    items: [
+      { id: 'customers', label: '會員管理', permission: 'users:manage', icon: '♙' },
+      { id: 'members', label: '成員管理', permission: 'users:manage', icon: '♧' },
+      { id: 'roles', label: '角色與權限', permission: 'roles:manage', icon: '⌘' },
+    ],
+  },
 ]
-const visibleNavigation = computed(() => navigation.filter((item) => auth.hasPermission(item.permission)))
-const pagedOrders = computed(() =>
-  orders.value.slice((orderPage.value - 1) * dataTableSize, orderPage.value * dataTableSize),
-)
-const pagedCustomers = computed(() =>
-  customers.value.slice((customerPage.value - 1) * dataTableSize, customerPage.value * dataTableSize),
-)
-const pagedStaff = computed(() =>
-  auth.accounts.slice((staffPage.value - 1) * dataTableSize, staffPage.value * dataTableSize),
+const visibleNavigationGroups = computed(() =>
+  navigationGroups
+    .map((group) => ({
+      ...group,
+      items: group.items.filter((item) => auth.hasPermission(item.permission)),
+    }))
+    .filter((group) => group.items.length),
 )
 const activePageLabel = computed(
-  () => navigation.find((item) => item.id === activeTab.value)?.label || '營運總覽',
+  () =>
+    navigationGroups.flatMap((group) => group.items).find((item) => item.id === activeTab.value)?.label ||
+    '營運總覽',
 )
 const selectedRole = computed(() => auth.getRole(selectedRoleId.value))
 const roleLevelGuide = computed(() =>
@@ -132,24 +148,91 @@ const fulfillmentLabels = {
   returned: '退貨完成',
   cancelled: '已取消',
 }
+const productTableColumns = [
+  { key: 'image', label: '圖片', sortable: false },
+  { key: 'name', label: '商品名稱' },
+  { key: 'categoryId', label: '分類', sortable: false },
+  { key: 'priceCents', label: '售價', sortValue: (row) => row.priceCents },
+  { key: 'stock', label: '庫存' },
+  { key: 'isActive', label: '上架狀態', sortable: false },
+  { key: 'availabilityAction', label: '上下架', sortable: false },
+  { key: 'editAction', label: '編輯', sortable: false },
+]
+const categoryTableColumns = [
+  { key: 'name', label: '分類名稱' },
+  { key: 'slug', label: '分類代碼' },
+  { key: 'isActive', label: '前台顯示', sortable: false },
+  { key: 'visibilityAction', label: '顯示控制', sortable: false },
+  { key: 'deleteAction', label: '刪除', sortable: false },
+]
+const couponTableColumns = [
+  { key: 'code', label: '優惠序號' },
+  { key: 'type', label: '折扣方式', sortable: false },
+  { key: 'usedCount', label: '使用次數' },
+  { key: 'expiresAt', label: '失效日期' },
+  { key: 'isActive', label: '狀態', sortable: false },
+]
+const orderTableColumns = [
+  { key: 'id', label: '訂單編號' },
+  { key: 'customerName', label: '會員' },
+  { key: 'recipientName', label: '收件人' },
+  { key: 'totalCents', label: '金額', sortValue: (row) => row.totalCents },
+  { key: 'fulfillmentStatus', label: '訂單狀態', sortable: false },
+  { key: 'createdAt', label: '建立時間' },
+]
+const customerTableColumns = [
+  { key: 'name', label: '會員姓名' },
+  { key: 'username', label: 'Email / 帳號' },
+  { key: 'phone', label: '電話' },
+  { key: 'orderCount', label: '訂單數' },
+  { key: 'paidAmountCents', label: '已付款金額', sortValue: (row) => row.paidAmountCents },
+]
+const staffTableColumns = [
+  { key: 'name', label: '管理人員' },
+  { key: 'username', label: '帳號' },
+  { key: 'roleLabel', label: '目前角色' },
+  { key: 'previewAction', label: '預覽', sortable: false },
+  { key: 'roleId', label: '變更角色', sortable: false },
+]
+const bestSellerTableColumns = [
+  { key: 'name', label: '商品' },
+  { key: 'unitsSold', label: '售出件數' },
+  { key: 'revenueCents', label: '營收' },
+]
+const recentOrderTableColumns = [
+  { key: 'id', label: '訂單編號' },
+  { key: 'customerName', label: '會員' },
+  { key: 'units', label: '件數' },
+  { key: 'totalCents', label: '金額' },
+  { key: 'fulfillmentStatus', label: '狀態', sortable: false },
+  { key: 'createdAt', label: '建立時間' },
+]
+const roleTableColumns = [
+  { key: 'label', label: '角色名稱' },
+  { key: 'level', label: '層級' },
+  { key: 'memberCount', label: '成員數' },
+  { key: 'permissions', label: '權限數', sortable: false },
+]
+const permissionTableColumns = [
+  { key: 'id', label: '權限代碼' },
+  { key: 'label', label: '權限名稱', sortable: false },
+  { key: 'groupLabel', label: '分類' },
+  { key: 'isSystem', label: '類型', sortable: false },
+  { key: 'deleteAction', label: '刪除', sortable: false },
+  { key: 'saveAction', label: '編輯', sortable: false },
+]
 
 const loadOrders = async () => {
   const params = new URLSearchParams()
   if (orderStatusFilter.value) params.set('status', orderStatusFilter.value)
-  if (orderSearch.value.trim()) params.set('search', orderSearch.value.trim())
   const data = await apiRequest(`/api/admin/orders${params.size ? `?${params}` : ''}`)
   orders.value = data.orders
-  orderPage.value = 1
   orderStatuses.value = data.statuses
 }
 
 const loadCustomers = async () => {
-  const params = customerSearch.value.trim()
-    ? `?search=${encodeURIComponent(customerSearch.value.trim())}`
-    : ''
-  const data = await apiRequest(`/api/admin/customers${params}`)
+  const data = await apiRequest('/api/admin/customers')
   customers.value = data.customers
-  customerPage.value = 1
 }
 
 const loadConvenienceData = async () => {
@@ -301,6 +384,11 @@ const loadAdminData = async () => {
         slideDrafts.value = site.slides.map((slide) => ({ ...slide }))
       }),
     )
+    tasks.push(
+      apiRequest('/api/categories').then((data) => {
+        categories.value = data
+      }),
+    )
     tasks.push(loadConvenienceData())
   }
   if (auth.hasPermission('products:manage')) {
@@ -373,9 +461,10 @@ const addSlide = async () => {
     description: newSlide.value.description.trim(),
     image: newSlide.value.image.trim(),
     action: '探索生活提案',
+    categoryId: newSlide.value.categoryId,
   })
   await saveSlides()
-  if (!errorMessage.value) newSlide.value = { title: '', description: '', image: '' }
+  if (!errorMessage.value) newSlide.value = { title: '', description: '', image: '', categoryId: '' }
 }
 
 const removeSlide = async (index) => {
@@ -528,11 +617,18 @@ const removePermission = async (permissionId) => {
 
 const resetProductDraft = () => {
   editingProductId.value = ''
+  showProductEditor.value = false
   productDraft.value = { name: '', description: '', price: '', image: '', stock: 0, isActive: true, categoryId: '' }
+}
+
+const openNewProduct = () => {
+  resetProductDraft()
+  showProductEditor.value = true
 }
 
 const editProduct = (product) => {
   editingProductId.value = product.id
+  showProductEditor.value = true
   productDraft.value = {
     name: product.name,
     description: product.description,
@@ -542,6 +638,8 @@ const editProduct = (product) => {
     isActive: Boolean(product.isActive),
     categoryId: product.categoryId || '',
   }
+  notice.value = `正在編輯「${product.name}」；上架狀態可直接切換儲存。`
+  errorMessage.value = ''
 }
 
 const saveProduct = async () => {
@@ -575,6 +673,26 @@ const saveProduct = async () => {
   }
 }
 
+const saveEditingProductStatus = async () => {
+  if (!editingProductId.value) return
+  const isActive = productDraft.value.isActive
+  try {
+    const updated = await apiRequest(
+      `/api/admin/products/${encodeURIComponent(editingProductId.value)}/status`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive }),
+      },
+    )
+    products.value = products.value.map((item) => (item.id === updated.id ? updated : item))
+    notice.value = isActive ? `「${updated.name}」已上架。` : `「${updated.name}」已下架。`
+    errorMessage.value = ''
+  } catch (error) {
+    productDraft.value.isActive = !isActive
+    showError(error, '更新商品上架狀態失敗。')
+  }
+}
+
 const uploadProductImage = async (event) => {
   const file = event.target.files?.[0]
   event.target.value = ''
@@ -598,16 +716,20 @@ const uploadProductImage = async (event) => {
   }
 }
 
-const archiveProduct = async (product) => {
+const toggleProductStatus = async (product) => {
   try {
-    await apiRequest(`/api/admin/products/${encodeURIComponent(product.id)}`, { method: 'DELETE' })
-    products.value = products.value.map((item) =>
-      item.id === product.id ? { ...item, isActive: false } : item,
+    const updated = await apiRequest(
+      `/api/admin/products/${encodeURIComponent(product.id)}/status`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive: !product.isActive }),
+      },
     )
-    notice.value = `「${product.name}」已下架。`
+    products.value = products.value.map((item) => (item.id === updated.id ? updated : item))
+    notice.value = updated.isActive ? `「${product.name}」已重新上架。` : `「${product.name}」已下架。`
     errorMessage.value = ''
   } catch (error) {
-    showError(error, '商品下架失敗。')
+    showError(error, '更新商品上架狀態失敗。')
   }
 }
 
@@ -619,10 +741,16 @@ const createCategory = async () => {
     })
     categories.value = [...categories.value, category].sort((a, b) => a.sortOrder - b.sortOrder)
     categoryDraft.value = { name: '', slug: '' }
+    showCategoryEditor.value = false
     notice.value = '商品分類已建立。'
   } catch (error) {
     showError(error, '建立商品分類失敗。')
   }
+}
+
+const openCategoryEditor = () => {
+  categoryDraft.value = { name: '', slug: '' }
+  showCategoryEditor.value = true
 }
 
 const toggleCategory = async (category) => {
@@ -729,15 +857,23 @@ const logout = async () => {
       </div>
       <div class="sidebar-label">工作空間</div>
       <nav id="admin-navigation" class="admin-nav" aria-label="後台導覽">
-        <button
-          v-for="item in visibleNavigation"
-          :key="item.id"
-          :class="{ active: activeTab === item.id }"
-          @click="activeTab = item.id; menuOpen = false"
+        <section
+          v-for="group in visibleNavigationGroups"
+          :key="group.label"
+          class="admin-nav-group"
+          :aria-label="group.label"
         >
-          <span class="nav-icon">{{ item.icon }}</span>{{ item.label }}
-          <span v-if="item.id === 'slides'" class="nav-badge">編輯</span>
-        </button>
+          <span class="admin-nav-group-label">{{ group.label }}</span>
+          <button
+            v-for="item in group.items"
+            :key="item.id"
+            :class="{ active: activeTab === item.id }"
+            @click="activeTab = item.id; menuOpen = false"
+          >
+            <span class="nav-icon">{{ item.icon }}</span>{{ item.label }}
+            <span v-if="item.id === 'slides'" class="nav-badge">編輯</span>
+          </button>
+        </section>
       </nav>
       <div class="sidebar-bottom">
         <div class="sidebar-help">
@@ -864,6 +1000,13 @@ const logout = async () => {
               <label class="form-field"><span>主標題</span><input v-model="slide.title" maxlength="100" /></label>
               <label class="form-field"><span>簡介文字</span><textarea v-model="slide.description" rows="2" maxlength="300" /></label>
               <label class="form-field"><span>按鈕文字</span><input v-model="slide.action" maxlength="80" /></label>
+              <label class="form-field">
+                <span>按鈕跳轉分類</span>
+                <select v-model="slide.categoryId">
+                  <option value="">全部商品</option>
+                  <option v-for="category in categories" :key="category.id" :value="category.id">{{ category.name }}</option>
+                </select>
+              </label>
               <label class="form-field"><span>圖片網址</span><input v-model="slide.image" type="url" /></label>
               <button class="save-slide-button" @click="saveSlides">儲存變更 <span>→</span></button>
             </div>
@@ -875,10 +1018,64 @@ const logout = async () => {
             <input v-model="newSlide.title" required maxlength="100" placeholder="主標題" aria-label="新輪播主標題" />
             <input v-model="newSlide.description" required maxlength="300" placeholder="簡介文字" aria-label="新輪播簡介文字" />
             <input v-model="newSlide.image" type="url" required placeholder="圖片網址 https://..." aria-label="新輪播圖片網址" />
+            <select v-model="newSlide.categoryId" aria-label="新輪播跳轉分類">
+              <option value="">全部商品</option>
+              <option v-for="category in categories" :key="category.id" :value="category.id">{{ category.name }}</option>
+            </select>
             <button type="submit" class="save-slide-button">新增圖片 <span>＋</span></button>
           </div>
         </form>
         <p class="storage-note"><span>ⓘ</span> 圖片檔案由後端儲存；支援 JPG、PNG、WebP 與 GIF，大小限制 5 MB。</p>
+      </div>
+
+      <div v-else-if="activeTab === 'categories' && auth.hasPermission('products:manage')" class="admin-content">
+        <section class="welcome-row">
+          <div>
+            <div class="page-kicker"><span class="status-pulse" /> PRODUCT CATEGORIES</div>
+            <h1>商品分類</h1>
+            <p>獨立管理前台商城顯示的商品分類。</p>
+          </div>
+          <button class="outline-button" type="button" @click="openCategoryEditor">新增分類 ＋</button>
+        </section>
+        <section class="dashboard-card category-manager-card">
+          <div class="card-heading"><div><span class="section-kicker">CATEGORY LIST</span><h2>分類列表</h2></div><span class="member-count">{{ categories.length }} 個分類</span></div>
+          <AdminDataTable
+            :rows="categories"
+            :columns="categoryTableColumns"
+            :search-keys="['name', 'slug']"
+            search-placeholder="搜尋分類名稱或代碼…"
+          >
+            <template #cell-isActive="{ row }">
+              <span :class="row.isActive ? 'order-status status-paid' : 'order-status status-cancelled'">{{ row.isActive ? '前台顯示' : '已隱藏' }}</span>
+            </template>
+            <template #cell-visibilityAction="{ row }"><button class="store-secondary-button" type="button" @click="toggleCategory(row)">{{ row.isActive ? '隱藏' : '顯示' }}</button></template>
+            <template #cell-deleteAction="{ row }"><button class="catalog-delete-button" type="button" @click="deleteCategory(row)">刪除</button></template>
+          </AdminDataTable>
+        </section>
+        <Teleport to="body">
+          <div
+            v-if="showCategoryEditor"
+            class="product-modal-backdrop"
+            :class="{ 'product-modal-dark': darkTheme }"
+            @click.self="showCategoryEditor = false"
+            @keydown.esc="showCategoryEditor = false"
+          >
+            <section class="dashboard-card category-editor-modal" role="dialog" aria-modal="true" aria-label="新增商品分類">
+              <div class="card-heading">
+                <div><span class="section-kicker">NEW CATEGORY</span><h2>新增商品分類</h2></div>
+                <button class="store-secondary-button" type="button" @click="showCategoryEditor = false">關閉</button>
+              </div>
+              <form class="category-create-form" @submit.prevent="createCategory">
+                <label class="form-field"><span>分類名稱</span><input v-model.trim="categoryDraft.name" required maxlength="40" placeholder="例如 居家生活" /></label>
+                <label class="form-field"><span>分類代碼</span><input v-model.trim="categoryDraft.slug" required maxlength="60" pattern="[A-Za-z0-9_-]{1,60}" placeholder="home" /></label>
+                <div class="product-editor-modal-actions">
+                  <button class="store-secondary-button" type="button" @click="showCategoryEditor = false">取消</button>
+                  <button class="save-slide-button" type="submit">建立分類 <span>＋</span></button>
+                </div>
+              </form>
+            </section>
+          </div>
+        </Teleport>
       </div>
 
       <div v-else-if="activeTab === 'products' && auth.hasPermission('products:manage')" class="admin-content">
@@ -888,62 +1085,71 @@ const logout = async () => {
             <h1>商品管理</h1>
             <p>上架商品、維護價格與庫存；下架商品不會出現在前台。</p>
           </div>
-          <button class="outline-button" @click="resetProductDraft">新增商品 ＋</button>
+          <button class="outline-button" type="button" @click="openNewProduct">新增商品 ＋</button>
         </section>
 
-        <section class="dashboard-card category-manager-card">
-          <div class="card-heading"><div><span class="section-kicker">PRODUCT CATEGORIES</span><h2>商品分類管理</h2></div></div>
-          <form class="category-create-form" @submit.prevent="createCategory">
-            <label class="form-field"><span>分類名稱</span><input v-model.trim="categoryDraft.name" required maxlength="40" placeholder="例如 居家生活" /></label>
-            <label class="form-field"><span>分類代碼</span><input v-model.trim="categoryDraft.slug" required maxlength="60" pattern="[A-Za-z0-9_-]{1,60}" placeholder="home" /></label>
-            <button class="save-slide-button" type="submit">新增分類 <span>＋</span></button>
-          </form>
-          <div class="category-admin-list">
-            <article v-for="category in categories" :key="category.id" class="category-admin-row">
-              <div><strong>{{ category.name }}</strong><code>{{ category.slug }}</code></div>
-              <span :class="category.isActive ? 'order-status status-paid' : 'order-status status-cancelled'">{{ category.isActive ? '前台顯示' : '已隱藏' }}</span>
-              <button class="store-secondary-button" type="button" @click="toggleCategory(category)">{{ category.isActive ? '隱藏' : '顯示' }}</button>
-              <button class="catalog-delete-button" type="button" @click="deleteCategory(category)">刪除</button>
-            </article>
-          </div>
-        </section>
-
-        <section class="dashboard-card product-editor-card">
-          <div class="card-heading">
-            <div><span class="section-kicker">{{ editingProductId ? 'EDIT PRODUCT' : 'NEW PRODUCT' }}</span><h2>{{ editingProductId ? '編輯商品' : '新增商品' }}</h2></div>
-            <button v-if="editingProductId" class="store-secondary-button" @click="resetProductDraft">取消編輯</button>
-          </div>
-          <form class="product-editor-form" @submit.prevent="saveProduct">
-            <label class="form-field"><span>商品名稱</span><input v-model.trim="productDraft.name" required maxlength="100" /></label>
-            <label class="form-field"><span>商品分類</span><select v-model="productDraft.categoryId"><option value="">未分類</option><option v-for="category in categories" :key="category.id" :value="category.id">{{ category.name }}</option></select></label>
-            <label class="form-field"><span>售價（新台幣）</span><input v-model="productDraft.price" required type="number" min="0" max="1000000" step="1" inputmode="decimal" /></label>
-            <label class="form-field"><span>庫存數量</span><input v-model.number="productDraft.stock" required type="number" min="0" max="1000000" step="1" /></label>
-            <label class="form-field product-description-field"><span>商品介紹</span><textarea v-model.trim="productDraft.description" maxlength="2000" rows="3" /></label>
-            <label class="form-field product-image-field"><span>商品圖片 HTTPS 網址或已上傳圖片</span><input v-model.trim="productDraft.image" required type="text" placeholder="https://... 或 /uploads/..." /></label>
-            <label class="product-upload-button">
-              <input type="file" accept="image/jpeg,image/png,image/webp,image/gif" @change="uploadProductImage" />
-              上傳圖片（5 MB 內）
-            </label>
-            <label class="product-active-toggle"><input v-model="productDraft.isActive" type="checkbox" />立即上架</label>
-            <button class="save-slide-button" type="submit">{{ editingProductId ? '儲存商品' : '建立並上架' }} <span>→</span></button>
-          </form>
-        </section>
-
-        <section class="product-admin-grid">
-          <article v-for="product in products" :key="product.id" class="dashboard-card product-admin-card" :class="{ 'product-archived': !product.isActive }">
-            <img :src="product.image" :alt="product.name" />
-            <div class="product-admin-copy">
-              <div class="product-admin-heading"><h2>{{ product.name }}</h2><span :class="product.isActive ? 'order-status status-paid' : 'order-status status-cancelled'">{{ product.isActive ? '上架中' : '已下架' }}</span></div>
-              <p>{{ product.description }}</p>
-              <small class="product-category-chip">{{ categories.find((category) => category.id === product.categoryId)?.name || '未分類' }}</small>
-              <div class="product-admin-meta"><strong>NT$ {{ (product.priceCents / 100).toLocaleString('zh-TW') }}</strong><span>庫存 {{ product.stock }}</span></div>
-              <div class="product-admin-actions">
-                <button class="store-secondary-button" @click="editProduct(product)">編輯 / 上下架</button>
-                <button v-if="product.isActive" class="catalog-delete-button" @click="archiveProduct(product)">下架</button>
+        <Teleport to="body">
+          <div
+            v-if="showProductEditor"
+            class="product-modal-backdrop"
+            :class="{ 'product-modal-dark': darkTheme }"
+            @click.self="resetProductDraft"
+            @keydown.esc="resetProductDraft"
+          >
+            <section class="dashboard-card product-editor-card product-editor-modal" role="dialog" aria-modal="true" :aria-label="editingProductId ? '編輯商品' : '新增商品'">
+              <div class="card-heading">
+                <div><span class="section-kicker">{{ editingProductId ? 'EDIT PRODUCT' : 'NEW PRODUCT' }}</span><h2>{{ editingProductId ? '編輯商品' : '新增商品' }}</h2></div>
+                <button class="store-secondary-button" type="button" @click="resetProductDraft">關閉</button>
               </div>
-            </div>
-          </article>
-          <p v-if="!products.length" class="shop-empty-state">目前還沒有商品。</p>
+              <form class="product-editor-form" @submit.prevent="saveProduct">
+                <label class="form-field"><span>商品名稱</span><input v-model.trim="productDraft.name" required maxlength="100" /></label>
+                <label class="form-field"><span>商品分類</span><select v-model="productDraft.categoryId"><option value="">未分類</option><option v-for="category in categories" :key="category.id" :value="category.id">{{ category.name }}</option></select></label>
+                <label class="form-field"><span>售價（新台幣）</span><input v-model="productDraft.price" required type="number" min="0" max="1000000" step="1" inputmode="decimal" /></label>
+                <label class="form-field"><span>庫存數量</span><input v-model.number="productDraft.stock" required type="number" min="0" max="1000000" step="1" /></label>
+                <label class="form-field product-description-field"><span>商品介紹</span><textarea v-model.trim="productDraft.description" maxlength="2000" rows="3" /></label>
+                <label class="form-field product-image-field"><span>商品圖片 HTTPS 網址或已上傳圖片</span><input v-model.trim="productDraft.image" required type="text" placeholder="https://... 或 /uploads/..." /></label>
+                <label class="product-upload-button">
+                  <input type="file" accept="image/jpeg,image/png,image/webp,image/gif" @change="uploadProductImage" />
+                  上傳圖片（5 MB 內）
+                </label>
+                <label class="product-active-toggle">
+                  <input
+                    v-model="productDraft.isActive"
+                    type="checkbox"
+                    @change="editingProductId && saveEditingProductStatus()"
+                  />
+                  {{ editingProductId ? '上架狀態（切換即儲存）' : '立即上架' }}
+                </label>
+                <div class="product-editor-modal-actions">
+                  <button class="store-secondary-button" type="button" @click="resetProductDraft">取消</button>
+                  <button class="save-slide-button" type="submit">{{ editingProductId ? '儲存商品' : '建立商品' }} <span>→</span></button>
+                </div>
+              </form>
+            </section>
+          </div>
+        </Teleport>
+
+        <section class="dashboard-card sales-table-card">
+          <div class="card-heading"><div><span class="section-kicker">PRODUCT LIST</span><h2>商品列表</h2></div><span class="member-count">{{ products.length }} 件</span></div>
+          <AdminDataTable
+            :rows="products"
+            :columns="productTableColumns"
+            :search-keys="['name', 'description']"
+            search-placeholder="搜尋商品名稱或介紹…"
+          >
+            <template #cell-image="{ row }">
+              <img class="product-table-thumbnail" :src="row.image" :alt="`${row.name}預覽圖`" loading="lazy" />
+            </template>
+            <template #cell-categoryId="{ row }">
+              {{ categories.find((category) => category.id === row.categoryId)?.name || '未分類' }}
+            </template>
+            <template #cell-priceCents="{ value }">NT$ {{ (value / 100).toLocaleString('zh-TW') }}</template>
+            <template #cell-isActive="{ row }">
+              <span :class="row.isActive ? 'order-status status-paid' : 'order-status status-cancelled'">{{ row.isActive ? '上架中' : '已下架' }}</span>
+            </template>
+            <template #cell-editAction="{ row }"><button class="store-secondary-button" type="button" @click="editProduct(row)">編輯</button></template>
+            <template #cell-availabilityAction="{ row }"><button class="catalog-delete-button" type="button" @click="toggleProductStatus(row)">{{ row.isActive ? '下架' : '重新上架' }}</button></template>
+          </AdminDataTable>
         </section>
       </div>
 
@@ -1009,15 +1215,24 @@ const logout = async () => {
 
         <section class="dashboard-card coupon-list-card">
           <div class="card-heading"><div><span class="section-kicker">COUPON LIST</span><h2>優惠序號清單</h2></div></div>
-          <div class="coupon-table">
-            <article v-for="coupon in coupons" :key="coupon.id" class="coupon-row">
-              <div><strong>{{ coupon.code }}</strong><span>{{ coupon.type === 'percent' ? `打 ${coupon.value} %` : `折抵 NT$ ${(coupon.value / 100).toLocaleString('zh-TW')}` }}</span></div>
-              <div class="coupon-meta"><span>已用 {{ coupon.usedCount }} / {{ coupon.usageLimit || '不限' }}</span><span>{{ coupon.expiresAt ? `至 ${new Date(coupon.expiresAt).toLocaleString('zh-TW')}` : '無失效日期' }}</span></div>
-              <span :class="coupon.isActive ? 'order-status status-paid' : 'order-status status-cancelled'">{{ coupon.isActive ? '啟用中' : '已停用' }}</span>
-              <button class="store-secondary-button" @click="toggleCoupon(coupon)">{{ coupon.isActive ? '停用' : '啟用' }}</button>
-            </article>
-            <p v-if="!coupons.length" class="shop-empty-state">目前還沒有優惠序號。</p>
-          </div>
+          <AdminDataTable
+            :rows="coupons"
+            :columns="couponTableColumns"
+            :search-keys="['code', 'type']"
+            search-placeholder="搜尋優惠序號…"
+          >
+            <template #cell-type="{ row }">
+              {{ row.type === 'percent' ? `打 ${row.value}%` : `折抵 NT$ ${(row.value / 100).toLocaleString('zh-TW')}` }}
+            </template>
+            <template #cell-usedCount="{ row }">{{ row.usedCount }} / {{ row.usageLimit || '不限' }}</template>
+            <template #cell-expiresAt="{ value }">{{ value ? new Date(value).toLocaleString('zh-TW') : '無期限' }}</template>
+            <template #cell-isActive="{ row }">
+              <span :class="row.isActive ? 'order-status status-paid' : 'order-status status-cancelled'">{{ row.isActive ? '啟用中' : '已停用' }}</span>
+            </template>
+            <template #actions="{ row }">
+              <button class="store-secondary-button" type="button" @click="toggleCoupon(row)">{{ row.isActive ? '停用' : '啟用' }}</button>
+            </template>
+          </AdminDataTable>
         </section>
       </div>
 
@@ -1028,32 +1243,25 @@ const logout = async () => {
         <section class="dashboard-card order-filter-card">
           <div class="order-filter-grid">
             <label class="form-field"><span>訂單狀態</span><select v-model="orderStatusFilter" @change="loadOrders"><option value="">全部狀態</option><option v-for="status in orderStatuses" :key="status" :value="status">{{ fulfillmentLabels[status] }}</option></select></label>
-            <label class="form-field"><span>搜尋訂單</span><input v-model="orderSearch" placeholder="訂單編號、會員、收件人或電話" @input="loadOrders" /></label>
           </div>
         </section>
         <section class="dashboard-card sales-table-card">
           <div class="card-heading"><div><span class="section-kicker">ORDER LIST</span><h2>訂單列表</h2></div><span class="member-count">{{ orders.length }} 筆</span></div>
-          <div v-if="orders.length" class="order-admin-table">
-            <div class="order-admin-row order-admin-head"><span>訂單 / 會員</span><span>金額</span><span>狀態</span><span>操作</span></div>
-            <article v-for="order in pagedOrders" :key="order.id" class="order-admin-row">
-              <button class="order-admin-id" type="button" @click="openOrderDetail(order)">
-                <strong>{{ order.id }}</strong>
-                <small>{{ order.customerName }} · {{ new Date(order.createdAt).toLocaleString('zh-TW') }}</small>
-              </button>
-              <strong>NT$ {{ (order.totalCents / 100).toLocaleString('zh-TW') }}</strong>
-              <select :value="order.fulfillmentStatus" :aria-label="`${order.id}狀態`" @change="updateOrderStatus(order, $event.target.value)">
+          <AdminDataTable
+            :rows="orders"
+            :columns="orderTableColumns"
+            :search-keys="['id', 'customerName', 'customerUsername', 'recipientName', 'recipientPhone']"
+            search-placeholder="搜尋訂單、會員或收件人…"
+          >
+            <template #cell-totalCents="{ value }">NT$ {{ (value / 100).toLocaleString('zh-TW') }}</template>
+            <template #cell-fulfillmentStatus="{ row }">
+              <select :value="row.fulfillmentStatus" :aria-label="`${row.id}狀態`" @change="updateOrderStatus(row, $event.target.value)">
                 <option v-for="status in orderStatuses" :key="status" :value="status">{{ fulfillmentLabels[status] }}</option>
               </select>
-              <button class="store-secondary-button" type="button" @click="openOrderDetail(order)">查看詳情</button>
-            </article>
-          </div>
-          <div v-if="orders.length" class="datatable-pagination">
-            <span>每頁 {{ dataTableSize }} 筆，共 {{ orders.length }} 筆</span>
-            <button :disabled="orderPage === 1" @click="orderPage -= 1">上一頁</button>
-            <strong>{{ orderPage }} / {{ Math.max(1, Math.ceil(orders.length / dataTableSize)) }}</strong>
-            <button :disabled="orderPage >= Math.ceil(orders.length / dataTableSize)" @click="orderPage += 1">下一頁</button>
-          </div>
-          <p v-else class="shop-empty-state">沒有符合條件的訂單。</p>
+            </template>
+            <template #cell-createdAt="{ value }">{{ new Date(value).toLocaleString('zh-TW') }}</template>
+            <template #actions="{ row }"><button class="store-secondary-button" type="button" @click="openOrderDetail(row)">查看詳情</button></template>
+          </AdminDataTable>
         </section>
       </div>
 
@@ -1073,26 +1281,29 @@ const logout = async () => {
         </section>
         <section class="dashboard-card sales-table-card">
           <div class="card-heading"><div><span class="section-kicker">BEST SELLERS</span><h2>熱銷商品</h2></div></div>
-          <div v-if="sales?.bestSellers?.length" class="sales-table">
-            <div class="sales-table-row sales-table-head"><span>商品</span><span>售出件數</span><span>營收</span></div>
-            <div v-for="(item, index) in sales.bestSellers" :key="item.productId" class="sales-table-row">
-              <span><b class="sales-rank">{{ index + 1 }}</b>{{ item.name }}</span><strong>{{ item.unitsSold }}</strong><strong>NT$ {{ (item.revenueCents / 100).toLocaleString('zh-TW') }}</strong>
-            </div>
-          </div>
-          <p v-else class="shop-empty-state">尚無已付款銷售資料。測試訂單完成模擬付款後，銷量會顯示於此。</p>
+          <AdminDataTable
+            :rows="sales?.bestSellers || []"
+            :columns="bestSellerTableColumns"
+            :search-keys="['name']"
+            search-placeholder="搜尋商品…"
+          >
+            <template #cell-revenueCents="{ value }">NT$ {{ (value / 100).toLocaleString('zh-TW') }}</template>
+          </AdminDataTable>
         </section>
         <section class="dashboard-card sales-table-card">
           <div class="card-heading"><div><span class="section-kicker">RECENT ORDERS</span><h2>近期訂單</h2></div><span class="member-count">{{ sales?.recentOrders?.length || 0 }} 筆</span></div>
-          <div v-if="sales?.recentOrders?.length" class="sales-table">
-            <div class="sales-table-row sales-order-head"><span>訂單 / 會員</span><span>件數</span><span>金額</span><span>狀態</span></div>
-            <div v-for="order in sales.recentOrders" :key="order.id" class="sales-table-row sales-order-row">
-              <span><strong>{{ order.id }}</strong><small>{{ order.customerName }} · {{ new Date(order.createdAt).toLocaleString('zh-TW') }}</small></span>
-              <span>{{ order.units }}</span>
-              <strong>NT$ {{ (order.totalCents / 100).toLocaleString('zh-TW') }}</strong>
-              <span class="order-status" :class="`status-${order.fulfillmentStatus || order.status}`">{{ fulfillmentLabels[order.fulfillmentStatus] || { pending: '待付款', paid: '已付款', cancelled: '已取消' }[order.status] }}</span>
-            </div>
-          </div>
-          <p v-else class="shop-empty-state">目前還沒有訂單。</p>
+          <AdminDataTable
+            :rows="sales?.recentOrders || []"
+            :columns="recentOrderTableColumns"
+            :search-keys="['id', 'customerName']"
+            search-placeholder="搜尋訂單或會員…"
+          >
+            <template #cell-totalCents="{ value }">NT$ {{ (value / 100).toLocaleString('zh-TW') }}</template>
+            <template #cell-fulfillmentStatus="{ row }">
+              <span class="order-status" :class="`status-${row.fulfillmentStatus || row.status}`">{{ fulfillmentLabels[row.fulfillmentStatus] || { pending: '待付款', paid: '已付款', cancelled: '已取消' }[row.status] }}</span>
+            </template>
+            <template #cell-createdAt="{ value }">{{ new Date(value).toLocaleString('zh-TW') }}</template>
+          </AdminDataTable>
         </section>
       </div>
 
@@ -1100,28 +1311,18 @@ const logout = async () => {
         <section class="welcome-row">
           <div><div class="page-kicker"><span class="status-pulse" /> CUSTOMER MANAGEMENT</div><h1>會員管理</h1><p>一般會員清單、聯絡資訊、訂單數量與消費金額。</p></div>
         </section>
-        <section class="dashboard-card order-filter-card">
-          <label class="form-field customer-search-field"><span>搜尋會員</span><input v-model="customerSearch" placeholder="姓名、帳號、Email 或電話" @input="loadCustomers" /></label>
-        </section>
         <section class="dashboard-card customer-list-card">
           <div class="card-heading"><div><span class="section-kicker">CUSTOMER LIST</span><h2>一般會員列表</h2></div><span class="member-count">{{ customers.length }} 位</span></div>
-          <div v-if="customers.length" class="customer-admin-table">
-            <div class="customer-admin-row customer-admin-head"><span>會員</span><span>聯絡資訊</span><span>訂單</span><span>已付款金額</span><span>操作</span></div>
-            <article v-for="customer in pagedCustomers" :key="customer.id" class="customer-admin-row">
-              <div><strong>{{ customer.name }}</strong><small>@{{ customer.username }}</small></div>
-              <div><strong>{{ customer.email || '未填 Email' }}</strong><small>{{ customer.phone || '未填電話' }}</small></div>
-              <strong>{{ customer.orderCount }} 筆</strong>
-              <strong>NT$ {{ (customer.paidAmountCents / 100).toLocaleString('zh-TW') }}</strong>
-              <button class="store-secondary-button" type="button" @click="openMemberDetail(customer)">查看詳情</button>
-            </article>
-          </div>
-          <div v-if="customers.length" class="datatable-pagination">
-            <span>每頁 {{ dataTableSize }} 筆，共 {{ customers.length }} 筆</span>
-            <button :disabled="customerPage === 1" @click="customerPage -= 1">上一頁</button>
-            <strong>{{ customerPage }} / {{ Math.max(1, Math.ceil(customers.length / dataTableSize)) }}</strong>
-            <button :disabled="customerPage >= Math.ceil(customers.length / dataTableSize)" @click="customerPage += 1">下一頁</button>
-          </div>
-          <p v-else class="shop-empty-state">沒有符合條件的會員。</p>
+          <AdminDataTable
+            :rows="customers"
+            :columns="customerTableColumns"
+            :search-keys="['name', 'username', 'email', 'phone']"
+            search-placeholder="搜尋會員姓名、Email 或電話…"
+          >
+            <template #cell-orderCount="{ value }">{{ value }} 筆</template>
+            <template #cell-paidAmountCents="{ value }">NT$ {{ (value / 100).toLocaleString('zh-TW') }}</template>
+            <template #actions="{ row }"><button class="store-secondary-button" type="button" @click="openMemberDetail(row)">查看詳情</button></template>
+          </AdminDataTable>
         </section>
       </div>
 
@@ -1129,29 +1330,22 @@ const logout = async () => {
         <section class="welcome-row"><div><div class="page-kicker"><span class="status-pulse" /> 團隊協作</div><h1>成員管理</h1><p>僅能管理權限層級低於自己的成員。</p></div></section>
         <section class="dashboard-card members-card">
           <div class="card-heading"><div><span class="section-kicker">TEAM MEMBERS</span><h2>成員清單</h2></div><span class="member-count">{{ auth.accounts.length }} 位成員</span></div>
-          <div class="staff-list">
-            <div class="staff-row staff-head"><span>管理人員</span><span>帳號</span><span>角色</span><span>操作</span></div>
-            <article v-for="account in pagedStaff" :key="account.id" class="staff-row">
-              <div class="staff-person"><i class="member-avatar avatar-coral">{{ account.name.slice(0, 1) }}</i><strong>{{ account.name }}</strong></div>
-              <code>@{{ account.username }}</code>
+          <AdminDataTable
+            :rows="auth.accounts"
+            :columns="staffTableColumns"
+            :search-keys="['name', 'username', 'roleLabel']"
+            search-placeholder="搜尋管理人員、帳號或角色…"
+          >
+            <template #cell-username="{ value }">@{{ value }}</template>
+            <template #cell-roleId="{ row }">
               <label class="account-role-select">
-                <select :value="account.roleId" :aria-label="`${account.name}的角色`" @change="updateAccountRole(account, $event)">
+                <select :value="row.roleId" :aria-label="`${row.name}的角色`" @change="updateAccountRole(row, $event)">
                   <option v-for="role in auth.assignableRoles" :key="role.id" :value="role.id">{{ role.label }}</option>
                 </select>
               </label>
-              <div class="staff-actions">
-                <button class="store-secondary-button" type="button" @click="openMemberDetail(account)">詳情</button>
-                <button class="member-eye-button" type="button" :aria-label="`以${account.name}視角預覽`" :title="`以${account.name}視角預覽`" @click="previewMember(account)">◉</button>
-              </div>
-            </article>
-            <p v-if="!auth.accounts.length" class="role-panel-caption">目前沒有可管理的下級成員。</p>
-          </div>
-          <div v-if="auth.accounts.length" class="datatable-pagination">
-            <span>每頁 {{ dataTableSize }} 筆，共 {{ auth.accounts.length }} 筆</span>
-            <button :disabled="staffPage === 1" @click="staffPage -= 1">上一頁</button>
-            <strong>{{ staffPage }} / {{ Math.max(1, Math.ceil(auth.accounts.length / dataTableSize)) }}</strong>
-            <button :disabled="staffPage >= Math.ceil(auth.accounts.length / dataTableSize)" @click="staffPage += 1">下一頁</button>
-          </div>
+            </template>
+            <template #cell-previewAction="{ row }"><button class="member-eye-button" type="button" :aria-label="`以${row.name}視角預覽`" :title="`以${row.name}視角預覽`" @click="previewMember(row)">◉</button></template>
+          </AdminDataTable>
         </section>
       </div>
 
@@ -1165,14 +1359,19 @@ const logout = async () => {
             <p class="role-panel-caption">
               數字越大層級越高；只能編輯層級低於自己的角色。你的層級：<strong>{{ auth.user?.level }}</strong>
             </p>
-            <div class="role-tree-list">
-              <button v-for="role in auth.roles" :key="role.id" class="role-tree-item" :class="{ selected: selectedRoleId === role.id }" @click="selectedRoleId = role.id">
-                <span class="role-tree-branch">●</span>
-                <span class="role-tree-name">{{ role.label }}</span>
-                <span class="role-level-badge">層級 {{ role.level }}</span>
-                <small>{{ role.permissions.length }} 權限</small>
-              </button>
-            </div>
+            <AdminDataTable
+              :rows="auth.roles"
+              :columns="roleTableColumns"
+              :search-keys="['label']"
+              search-placeholder="搜尋角色…"
+            >
+              <template #cell-permissions="{ row }">{{ row.permissions.length }} 項</template>
+              <template #actions="{ row }">
+                <button class="store-secondary-button" type="button" @click="selectedRoleId = row.id">
+                  {{ selectedRoleId === row.id ? '編輯中' : '編輯' }}
+                </button>
+              </template>
+            </AdminDataTable>
             <form class="new-role-form" @submit.prevent="createRole">
               <span class="section-kicker">ADD ROLE</span>
               <input v-model.trim="newRole.label" required maxlength="40" placeholder="新角色名稱" aria-label="新角色名稱" />
@@ -1225,17 +1424,19 @@ const logout = async () => {
         <section v-if="auth.hasPermission('permissions:manage')" class="dashboard-card permission-catalog-card">
           <div class="card-heading"><div><span class="section-kicker">PERMISSION CATALOG</span><h2>權限目錄</h2></div><span class="member-count">{{ auth.permissionItems.length }} 項權限</span></div>
           <p class="role-panel-caption">新增的權限可直接指派給您可管理的角色；系統權限不能刪除。</p>
-          <div class="permission-catalog">
-            <section v-for="group in auth.permissionTree" :key="group.id" class="catalog-group">
-              <h3>{{ group.label }}</h3>
-              <div v-for="permission in group.children" :key="permission.id" class="catalog-permission-row">
-                <code>{{ permission.id }}</code>
-                <input v-model="permissionNameDrafts[permission.id]" :aria-label="`${permission.label}權限名稱`" :placeholder="permission.label" />
-                <button class="catalog-save-button" @click="savePermissionName(permission.id)">儲存名稱</button>
-                <button class="catalog-delete-button" :disabled="permission.isSystem" @click="removePermission(permission.id)">刪除</button>
-              </div>
-            </section>
-          </div>
+          <AdminDataTable
+            :rows="auth.permissionItems"
+            :columns="permissionTableColumns"
+            :search-keys="['id', 'label', 'groupLabel']"
+            search-placeholder="搜尋權限代碼、名稱或分類…"
+          >
+            <template #cell-label="{ row }">
+              <input v-model="permissionNameDrafts[row.id]" :aria-label="`${row.label}權限名稱`" :placeholder="row.label" />
+            </template>
+            <template #cell-isSystem="{ row }">{{ row.isSystem ? '系統' : '自訂' }}</template>
+            <template #cell-saveAction="{ row }"><button class="catalog-save-button" type="button" @click="savePermissionName(row.id)">儲存</button></template>
+            <template #cell-deleteAction="{ row }"><button class="catalog-delete-button" type="button" :disabled="row.isSystem" @click="removePermission(row.id)">刪除</button></template>
+          </AdminDataTable>
           <form class="add-permission-form" @submit.prevent="addPermission">
             <input v-model.trim="newPermission.id" required maxlength="64" placeholder="權限代碼，例如 inventory:manage" aria-label="權限代碼" />
             <input v-model.trim="newPermission.label" required maxlength="60" placeholder="權限名稱" aria-label="權限名稱" />

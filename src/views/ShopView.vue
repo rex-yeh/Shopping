@@ -1,16 +1,25 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { apiRequest } from '../lib/api'
 import { useCartStore } from '../store/cart'
 import { isShowcaseMode, showcaseProducts } from '../lib/showcase'
 
 const cart = useCartStore()
+const route = useRoute()
 const products = ref([])
 const categories = ref([])
 const selectedCategory = ref('')
 const loading = ref(true)
 const errorMessage = ref('')
 const notice = ref('')
+watch(
+  () => route.query.category,
+  (category) => {
+    selectedCategory.value = typeof category === 'string' ? category : ''
+  },
+  { immediate: true },
+)
 const filteredProducts = computed(() =>
   selectedCategory.value
     ? products.value.filter((product) => product.categorySlug === selectedCategory.value)

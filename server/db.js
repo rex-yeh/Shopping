@@ -47,7 +47,8 @@ db.exec(`
     title TEXT NOT NULL,
     description TEXT NOT NULL,
     image TEXT NOT NULL,
-    action TEXT NOT NULL
+    action TEXT NOT NULL,
+    category_id TEXT REFERENCES product_categories(id) ON DELETE SET NULL
   );
   CREATE TABLE IF NOT EXISTS products (
     id TEXT PRIMARY KEY,
@@ -144,6 +145,10 @@ db.exec(`
 const productColumns = db.prepare('PRAGMA table_info(products)').all()
 if (!productColumns.some((column) => column.name === 'category_id')) {
   db.exec('ALTER TABLE products ADD COLUMN category_id TEXT REFERENCES product_categories(id) ON DELETE SET NULL')
+}
+const slideColumns = db.prepare('PRAGMA table_info(slides)').all()
+if (!slideColumns.some((column) => column.name === 'category_id')) {
+  db.exec('ALTER TABLE slides ADD COLUMN category_id TEXT REFERENCES product_categories(id) ON DELETE SET NULL')
 }
 
 if (db.prepare('SELECT COUNT(*) AS count FROM product_categories').get().count === 0) {

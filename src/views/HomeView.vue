@@ -8,6 +8,11 @@ const site = useSiteStore()
 const cart = useCartStore()
 const currentIndex = ref(0)
 const activeSlide = computed(() => site.slides[currentIndex.value] || site.slides[0])
+const slideDestination = computed(() =>
+  activeSlide.value?.categorySlug
+    ? { path: '/shop', query: { category: activeSlide.value.categorySlug } }
+    : '/shop',
+)
 let carouselTimer
 
 const showSlide = (index) => {
@@ -62,7 +67,7 @@ onUnmounted(() => window.clearInterval(carouselTimer))
         <span class="hero-eyebrow"><i /> {{ activeSlide.eyebrow }}</span>
         <h1>{{ activeSlide.title }}</h1>
         <p>{{ activeSlide.description }}</p>
-        <router-link to="/shop" class="hero-cta">{{ activeSlide.action }} <span>↗</span></router-link>
+        <router-link :to="slideDestination" class="hero-cta">{{ activeSlide.action }} <span>↗</span></router-link>
       </div>
 
       <div class="carousel-controls">
